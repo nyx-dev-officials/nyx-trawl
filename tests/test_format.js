@@ -93,5 +93,33 @@ console.log('\n[5] safeName uses the real extension, not the URL');
   ok('spaces not underscores', !safeName(rec, 0, 'png').replace(/\.\w+$/, '').includes('_'));
 }
 
+console.log('\n[9] video and container formats');
+{
+  // 'ftyp' marks the ISO base media container shared by MP4, MOV, 3GP, HEIF and
+  // AVIF. These were once two separate checks, and the image one came first, so
+  // every MP4 was detected as AVIF and written out with the wrong extension.
+  const ftyp = (...brand) => bytes(0, 0, 0, 24, 0x66, 0x74, 0x79, 0x70, ...brand, 0, 0, 0, 0);
+  const ascii = s => Array.from(s, c => c.charCodeAt(0));
+
+  ok('MP4 (isom)', sniff(ftyp(...ascii('isom'))).ext === 'mp4', sniff(ftyp(...ascii('isom'))).ext);
+  ok('MP4 (mp42)', sniff(ftyp(...ascii('mp42'))).ext === 'mp4');
+  ok('MP4 (avc1)', sniff(ftyp(...ascii('avc1'))).ext === 'mp4');
+  ok('MOV (qt  )', sniff(ftyp(...ascii('qt  '))).ext === 'mov');
+  ok('3GP', sniff(ftyp(...ascii('3gp4'))).ext === '3gp');
+  ok('AVIF still wins over MP4', sniff(ftyp(...ascii('avif'))).ext === 'avif',
+    sniff(ftyp(...ascii('avif'))).ext);
+  ok('HEIC still wins over MP4', sniff(ftyp(...ascii('heic'))).ext === 'heic',
+    sniff(ftyp(...ascii('heic'))).ext);
+
+  ok('WebM', sniff(bytes(0x1a, 0x45, 0xdf, 0xa3, 0, 0, 0, 0)).ext === 'webm');
+
+  const m3u8 = sniff(bytes(0x23, 0x45, 0x58, 0x54, 0x4d, 0x33, 0x55, 0x0a));
+  ok('HLS playlist detected', m3u8.ext === 'm3u8', m3u8.ext);
+  ok('and flagged as a playlist, not a video', m3u8.playlist === true);
+
+  ok('video types carry a video mime', sniff(ftyp(...ascii('isom'))).mime === 'video/mp4');
+  ok('unknown bytes are still bin', sniff(bytes(0, 1, 2, 3, 4, 5, 6, 7, 8, 9)).ext === 'bin');
+}
+
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

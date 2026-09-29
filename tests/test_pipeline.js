@@ -26,7 +26,7 @@ function method(name) {
 }
 
 const body = [
-  'fetchWithRetry', 'wait', 'measure', 'safeName', 'sniffBlob',
+  'fetchWithRetry', 'wait', 'measure', 'safeName', 'sniffBlob', 'candidatesFor', 'fallbackSizes',
   'estimateSize', 'folderFor', 'folderName', 'runPipeline', 'buildCsv', 'saveViaAnchor',
   'saveBlob', 'fetchDirect', 'describe', 'toDataUrl', 'sendToWorker', 'noteLanding'
 ].map(method).join('\n');
@@ -57,10 +57,29 @@ const describeReply = new Function(
 // tests asserting a path the product no longer uses.
 const FOLDER = /const FOLDER = '([^']+)'/.exec(src)[1];
 
+// Top-level helpers the class body calls. Read from the source, not copied,
+// so a rename cannot leave the tests exercising a different function.
+const kindOf = new Function(
+  'VIDEO_EXTS', 'ANIMATED_EXTS',
+  'return ' + /function kindOf\(([\s\S]*?)\n\}/.exec(src)[0] + ';'
+)(new Set(['mp4', 'm4v', 'mov', 'webm']), new Set(['gif']));
+
+const replaceExt = new Function(
+  'return ' + /function replaceExt\(([\s\S]*?)\n\}/.exec(src)[0] + ';'
+)();
+
 globalThis.fmtBytes = fmtBytes;
 globalThis.fmtClock = fmtClock;
 globalThis.describeReply = describeReply;
 globalThis.FOLDER = FOLDER;
+globalThis.kindOf = kindOf;
+globalThis.replaceExt = replaceExt;
+
+// The real static sniffer, lifted from the class so the harness can tell a GIF
+// from an MP4 from a photo.
+const sniffBody = /\n  static sniff\(bytes\) \{([\s\S]*?)\n  \}/.exec(src)[1];
+const sniffBytes = new Function('bytes', sniffBody);
+globalThis.sniffBytes = sniffBytes;
 
 // The ZIP writer is a real content script, loaded before content.js. Evaluating
 // it here tests the shipped file rather than a copy.
@@ -90,7 +109,13 @@ function harness(behaviour) {
   pv.updateProgress = () => {};
   pv.closeProgress = () => {};
   pv.resolveFormat = async () => null;
-  pv.sniffBlob = async () => ({ ext: 'jpg', mime: 'image/jpeg', lossy: true });
+  // Sniffs the real bytes rather than always claiming JPEG. Stubbing this to
+  // "jpg" made a GIF and an MP4 indistinguishable from a photo, which is exactly
+  // the confusion the mixed-media path exists to avoid.
+  pv.sniffBlob = async blob => {
+    const head = new Uint8Array(await blob.slice(0, 16).arrayBuffer());
+    return sniffBytes(head);
+  };
   // saveBlob(rec, filename, folder, blob)
   pv.saveBlob = (rec, name, folder, blob) => pv.written.push({
     name, size: blob ? blob.size : 0, folder
@@ -102,13 +127,30 @@ function harness(behaviour) {
   return pv;
 }
 
-// Stands in for a real Blob. The ZIP path reads the bytes via arrayBuffer(), so
-// the stub has to provide it, not just slice().
-const jpegBlob = (n) => ({
-  size: n, type: 'image/jpeg',
-  slice: (a, b) => ({ arrayBuffer: async () => new ArrayBuffer(16) }),
-  arrayBuffer: async () => new ArrayBuffer(Math.min(n, 4096))
+// A stand-in Blob. `head` is the real magic-byte prefix, returned by both
+// arrayBuffer() and slice() because the sniffer reads through slice() and the
+// ZIP writer reads through arrayBuffer(). Getting this wrong made every file
+// look like zeroes, i.e. "bin".
+const fakeBlob = (size, type, head) => ({
+  size, type, _head: Uint8Array.from(head),
+  slice: () => ({ arrayBuffer: async () => Uint8Array.from(head).buffer }),
+  arrayBuffer: async () => Uint8Array.from(head).buffer
 });
+
+const JPEG_HEAD = [0xff, 0xd8, 0xff, 0xe0, 0, 16, 0x4a, 0x46, 0x49, 0x46, 0, 1, 0, 0, 1, 0];
+const GIF_HEAD = [0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+const MP4_HEAD = [0, 0, 0, 24, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d, 0, 0, 0, 0];
+const WEBP_HEAD = [0x52,0x49,0x46,0x46,0,0,0,0,0x57,0x45,0x42,0x50,0x56,0x50,0x38,0x20];
+const M3U8_HEAD = [0x23, 0x45, 0x58, 0x54, 0x4d, 0x33, 0x55, 0x0a, 0, 0, 0, 0, 0, 0, 0, 0];
+
+const jpegBlob = (n) => fakeBlob(n, 'image/jpeg', JPEG_HEAD);
+// GIF89a — animated. Re-encoding this through a canvas is what silently turns a
+// moving pin into a still one.
+const gifBlob = () => fakeBlob(2_400_000, 'image/gif', GIF_HEAD);
+// ISO base media with an isom brand, which is what an MP4 starts with.
+const mp4Blob = () => fakeBlob(8_100_000, 'video/mp4', MP4_HEAD);
+// #EXTM3U — an HLS playlist, not a video.
+const playlistBlob = () => fakeBlob(4_000, 'application/vnd.apple.mpegurl', M3U8_HEAD);
 
 (async () => {
   console.log('\n[1] a run large enough to hit the archive limit still finishes');
@@ -487,6 +529,116 @@ console.log('\n[14] the bytes that reach disk are the bytes that were processed'
   ok('falls back to the network only when it must', fetches > 0, `${fetches} fetches`);
 
   global.fetch = realFetch;
+}
+
+console.log('\n[15] a mixed board saves each kind as itself');
+{
+  // The complaint this covers: in a bulk download, a video or a GIF came out as
+  // a still image. A GIF pushed through a canvas loses every frame but one, and
+  // an MP4 cannot be decoded as an image at all.
+  //
+  // Three pins means one archive, so the assertions are on the archive's
+  // contents rather than on individual writes.
+  const added = [];
+  const csv = [];
+  const RealZip = globalThis.NyxTrawlZip.ZipWriter;
+  globalThis.NyxTrawlZip.ZipWriter = class extends RealZip {
+    add(name, bytes) {
+      added.push(name);
+      if (name.endsWith('.csv')) csv.push(new TextDecoder().decode(bytes));
+      return super.add(name, bytes);
+    }
+  };
+
+  const rendered = [];
+  const pv = harness(async url => {
+    if (/\.gif(\?|$)/.test(url)) return gifBlob();
+    if (/\/videos\//.test(url)) return mp4Blob();
+    return jpegBlob(900_000);
+  });
+  pv.measure = async () => ({ width: 0, height: 0 });
+  // Stands in for the real encoder, so the result has WebP magic bytes and the
+  // sniffer sees what the pipeline would really have written.
+  pv.renderToBudget = async (blob, mime) => {
+    rendered.push(mime);
+    return {
+      blob: fakeBlob(blob.size, mime, WEBP_HEAD),
+      quality: 0.9, passes: 1, scaled: false, width: 100, height: 100
+    };
+  };
+  pv.resolveFormat = async () => 'image/webp';
+
+  try {
+    await pv.runPipeline([
+      { id: 'a'.repeat(16), url: 'https://i.pinimg.com/originals/a/a/aaaaaaaa.gif', type: 'gif', selected: true, order: 0, skipped: false, title: 'moving' },
+      { id: 'b'.repeat(16), url: 'https://v1.pinimg.com/videos/b/b/bbbbbbbb.mp4', type: 'video', selected: true, order: 1, skipped: false, title: 'clip' },
+      { id: 'c'.repeat(16), url: 'https://i.pinimg.com/originals/c/c/cccccccc.jpg', type: 'image', selected: true, order: 2, skipped: false, title: 'still' }
+    ]);
+  } finally {
+    globalThis.NyxTrawlZip.ZipWriter = RealZip;
+  }
+
+  const media = added.filter(n => !n.endsWith('.csv'));
+  ok('three files went into the archive', media.length === 3, media.join(' | '));
+  ok('the gif stayed a .gif', media.some(n => /\.gif$/.test(n)), media.join(' | '));
+  ok('the video stayed a .mp4', media.some(n => /\.mp4$/.test(n)), media.join(' | '));
+  ok('the still became .webp', media.some(n => /\.webp$/.test(n)), media.join(' | '));
+
+  // The decisive one: a re-encoded GIF is a single still frame.
+  ok('the canvas was used once, for the still only', rendered.length === 1,
+    `${rendered.length} call(s): ${rendered.join(',')}`);
+
+  // The manifest has to report what was actually written, not the DOM's guess,
+  // otherwise the CSV lies about every video and GIF in the archive.
+  const rows = (csv[0] || '').trim().split('\n').slice(1);
+  const types = rows.map(r => /","(gif|video|image)"/.exec(r)?.[1]).filter(Boolean);
+  ok('the CSV reports all three kinds', types.includes('gif') && types.includes('video')
+    && types.includes('image'), types.join(',') || (csv[0] || 'no csv').slice(0, 120));
+}
+
+console.log('\n[16] an HLS playlist is refused rather than saved');
+{
+  // Pinterest publishes most pin videos as .m3u8, which is a text file listing
+  // segments. Saving it looks like success and plays as nothing.
+  const added = [];
+  const RealZip = globalThis.NyxTrawlZip.ZipWriter;
+  globalThis.NyxTrawlZip.ZipWriter = class extends RealZip {
+    add(name, bytes) { added.push(name); return super.add(name, bytes); }
+  };
+  const pv = harness(async () => playlistBlob());
+  try {
+    await pv.runPipeline([
+      { id: 'd'.repeat(16), url: 'https://v1.pinimg.com/videos/d/d/dddddddd.m3u8', type: 'video', selected: true, order: 0, skipped: false }
+    ]);
+  } finally {
+    globalThis.NyxTrawlZip.ZipWriter = RealZip;
+  }
+
+  const media = added.filter(n => !n.endsWith('.csv'));
+  ok('nothing was written', media.length === 0, media.join(','));
+  ok('it was counted as a failure', pv.failed.length === 1, `${pv.failed.length}`);
+  ok('and said why', /playlist/i.test(pv.failed[0]?.reason || ''), pv.failed[0]?.reason);
+}
+
+console.log('\n[17] a video is looked for as an mp4, not just as a playlist');
+{
+  const pv = harness(async () => jpegBlob(10));
+  const list = pv.candidatesFor('https://v1.pinimg.com/videos/aa/bb/hash.m3u8');
+  ok('it tries the .mp4 first', /\.mp4$/.test(list[0]), list[0]);
+  ok('and the playlist as a last resort', /\.m3u8$/.test(list[list.length - 1]), list.join(' -> '));
+
+  const img = pv.candidatesFor('https://i.pinimg.com/736x/aa/bb/hash.jpg');
+  ok('an image still uses the size ladder', /originals/.test(img[1]), img.join(' -> '));
+
+  // A thumbnail must not be tried before a larger variant that exists.
+  const small = pv.candidatesFor('https://i.pinimg.com/236x/aa/bb/hash.jpg');
+  const order = small.map(u => (/\/(\d+x|originals)\//.exec(u) || [])[1]);
+  ok('sizes are tried largest first', order.join(',') === '236x,originals,736x,564x',
+    order.join(','));
+
+  // A video path has no size segment and must not be rewritten into one.
+  const vid = pv.candidatesFor('https://v1.pinimg.com/videos/aa/bb/hash.mp4');
+  ok('a video keeps its own path', !/\/(originals|\d+x)\//.test(vid[0]), vid[0]);
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);

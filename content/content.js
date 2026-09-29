@@ -44,6 +44,34 @@ const CHUNK = 100;
  */
 const FOLDER = 'NyxTrawl';
 
+const VIDEO_EXTS = new Set(['mp4', 'm4v', 'mov', 'webm']);
+const ANIMATED_EXTS = new Set(['gif']);
+
+/** Swaps a URL's file extension, leaving any query string alone. */
+function replaceExt(url, ext) {
+  try {
+    const u = new URL(url);
+    u.pathname = u.pathname.replace(/\.[a-z0-9]{2,5}$/i, ext);
+    return u.toString();
+  } catch {
+    return url;
+  }
+}
+
+/**
+ * Classifies by what the bytes turned out to be, not by what the DOM claimed.
+ *
+ * Pinterest labels a fair number of video pins as ordinary images, and a GIF is
+ * routinely served from an <img>. Trusting the tag meant videos were handed to
+ * a canvas and GIFs were flattened to a single frame.
+ */
+function kindOf(ext, isPlaylist) {
+  if (isPlaylist) return 'playlist';
+  if (VIDEO_EXTS.has(ext)) return 'video';
+  if (ANIMATED_EXTS.has(ext)) return 'gif';
+  return 'image';
+}
+
 const DEFAULTS = {
   theme: 'auto',
   fileNaming: 'title',
@@ -303,10 +331,21 @@ class NyxTrawl {
     try {
       const media = pin.querySelector(MEDIA_SELECTOR);
       if (!media) return null;
-      const raw = media.src || media.dataset.src || media.querySelector?.('source')?.src;
-      if (!raw || !raw.includes('pinimg.com')) return null;
+      // A <video> carries the real file on its <source>, and the element's own
+      // src is often a blob: URL that cannot be fetched at all. Collect every
+      // candidate and let the caller try them in order.
+      const sources = [
+        media.dataset.src,
+        media.querySelector?.('source')?.src,
+        media.querySelector?.('source')?.dataset?.src,
+        media.src
+      ].filter(s => s && s.includes('pinimg.com'));
 
-      const full = this.toOriginal(raw);
+      const raw = sources[0];
+      if (!raw) return null;
+
+      // Only rewrite a size segment, and never a video path.
+      const full = /\/videos\//i.test(raw) ? raw : this.toOriginal(raw);
       const id = this.idOf(full) || this.idOf(raw);
       if (!id) return null;
 
@@ -314,6 +353,9 @@ class NyxTrawl {
       return {
         id,
         url: full,
+        // Kept so a video whose first URL is a playlist still has somewhere to
+        // go. candidatesFor() walks them in order.
+        alternates: [...new Set(sources)].filter(s => s !== full),
         thumb: raw,
         type: pin.querySelector('video') ? 'video' : (/\.gif(\?|$)/i.test(full) ? 'gif' : 'image'),
         title: this.pinTitle(pin, media),
@@ -348,6 +390,8 @@ class NyxTrawl {
       const u = new URL(url);
       const parts = u.pathname.split('/');
       const i = parts.findIndex(p => /\d+x/.test(p));
+      // Only swap a size segment. A video path has none, and rewriting it
+      // anyway used to produce a URL that 404s for every video pin.
       if (i !== -1) parts[i] = 'originals';
       u.pathname = parts.join('/');
       return u.toString();
@@ -720,7 +764,7 @@ class NyxTrawl {
 
         <button class="pv-i" data-pv-panel title="Preview the selected pins">${svg('panel', 14)}<span>Preview</span></button>
         <button class="pv-i" data-pv-scan title="Scan the page again for pins that have loaded">${svg('scan', 14)}<span>Rescan</span></button>
-        <button class="pv-i pv-m-toggle" data-pv-enh aria-pressed="false" title="Sharpen, denoise and upscale on save">
+        <button class="pv-i pv-m-toggle" data-pv-enh aria-pressed="false" title="Sharpen, denoise and upscale still images on save. GIFs and videos are copied as-is.">
           ${svg('sparkle', 14)}<span>Enhance</span>
         </button>
         <button class="pv-i pv-i-retry" data-pv-retry hidden title="Download the pins that failed">
@@ -901,7 +945,7 @@ class NyxTrawl {
       const label = enh.querySelector('span');
       if (label) label.textContent = 'Enhance';
       enh.title = this.enhanceOn
-        ? `On: ${this.settings.upscaleTo}px, sharpen ${this.settings.sharpen}, denoise ${this.settings.denoise}`
+        ? `On for stills: ${this.settings.upscaleTo}px, sharpen ${this.settings.sharpen}, denoise ${this.settings.denoise}`
         : 'Sharpen, denoise and upscale on save';
     }
 
@@ -1508,16 +1552,34 @@ class NyxTrawl {
         if (r.error) {
           this.failed.push(rec);
         } else {
-          const d = await this.measure(r.blob);
-          rec.realWidth = d.width || rec.width;
-          rec.realHeight = d.height || rec.height;
+          let ext = r.sniffed.ext;
+
+          // What the bytes actually are, not what the DOM claimed. Pinterest
+          // marks some video pins as plain images, and a GIF that is labelled
+          // an image must not be re-encoded either way.
+          const kind = kindOf(ext, r.sniffed.playlist);
+          rec.type = kind;
           rec.actualKb = Math.round(r.blob.size / 1024);
 
+          // An HLS playlist is a text file listing segments, not a video.
+          // Saving it would look like success and play as nothing.
+          if (r.sniffed.playlist) {
+            rec.reason = 'only an HLS playlist was published, not a video file';
+            this.failed.push(rec);
+            this.updateProgress(i + 1, n, saved, performance.now() - t0, bytes);
+            continue;
+          }
+
           let out = r.blob;
-          let ext = r.sniffed.ext;
-          // One decode, one filter pass, one or two encodes — see
-          // renderToBudget for why this replaced enhance()+fitToBudget().
-          if (wantMime || this.settings.sizeTarget) {
+
+          // Only stills go through the canvas. A GIF re-encoded to WebP loses
+          // every frame but one, and an MP4 cannot be decoded as an image at
+          // all — so both bypass the image pipeline entirely and are written
+          // exactly as Pinterest served them.
+          if (kind === 'image' && (wantMime || this.settings.sizeTarget)) {
+            const d = await this.measure(r.blob);
+            rec.realWidth = d.width || rec.width;
+            rec.realHeight = d.height || rec.height;
             try {
               // renderToBudget decodes the image itself to get its dimensions,
               // so measuring it first here was a second full decode of a file
@@ -1538,6 +1600,14 @@ class NyxTrawl {
               console.warn('process failed, keeping original', e);
               rec.enhanced = false;
             }
+          } else {
+            rec.realWidth = rec.width;
+            rec.realHeight = rec.height;
+            // Says why, so the summary can explain itself instead of the user
+            // wondering why Enhance "did nothing" on this pin.
+            rec.passthrough = kind === 'gif' ? 'gif kept as-is to preserve animation'
+              : kind === 'video' ? 'video copied without re-encoding'
+              : 'kept as the original format';
           }
           rec.ext = ext;
           rec.finalKb = Math.round(out.size / 1024);
@@ -1599,7 +1669,16 @@ class NyxTrawl {
       // manifest holds {rec} only — blobs are released as soon as they land.
       const scaled = manifest.filter(m => m.rec?.wasScaled).length;
       const over = manifest.filter(m => m.rec?.overBudget).length;
+      // Reported by what was actually written, not by what the DOM claimed,
+      // because a mixed board is the normal case and "42 saved" says nothing
+      // about how many of those play.
+      const tally = { image: 0, gif: 0, video: 0 };
+      for (const m of manifest) {
+        if (tally[m.rec?.type] !== undefined) tally[m.rec.type]++;
+      }
       const bits = [`${saved} of ${n} saved`, fmtBytes(bytes)];
+      if (tally.video) bits.push(`${tally.video} video`);
+      if (tally.gif) bits.push(`${tally.gif} gif`);
       if (this.settings.sizeTarget) {
         bits.push(`budget ${fmtBytes(this.settings.sizeTarget * 1024)}`);
         if (scaled) bits.push(`${scaled} reduced to fit`);
@@ -1637,7 +1716,7 @@ class NyxTrawl {
     for (let attempt = 0; attempt < tries; attempt++) {
       if (this.abortController?.signal.aborted) return { error: 'aborted' };
       try {
-        const blob = await this.fetchBlob(rec.url);
+        const blob = await this.fetchBlob(rec.url, rec.alternates);
         if (blob && blob.size > 0) {
           return { blob, sniffed: await this.sniffBlob(blob) };
         }
@@ -1659,8 +1738,14 @@ class NyxTrawl {
    * a third 403. Walk down the ladder so the user gets the biggest size that
    * actually exists instead of a silent failure.
    */
-  async fetchBlob(url) {
-    const ladder = [url, ...this.fallbackSizes(url)];
+  async fetchBlob(url, alternates = []) {
+    // The pin's own URL first, then anything else the element offered, then the
+    // derived variants. A video pin often lists the playlist and the mp4 on
+    // separate elements and only one of them is fetchable.
+    const ladder = [...new Set([
+      ...this.candidatesFor(url),
+      ...alternates.flatMap(a => this.candidatesFor(a))
+    ])];
     let lastErr = null;
     for (const candidate of ladder) {
       if (!candidate) continue;
@@ -1671,7 +1756,11 @@ class NyxTrawl {
         });
         if (res.ok) {
           const blob = await res.blob();
-          if (blob.size > 0 && (blob.type.startsWith('image/') || blob.type.startsWith('video/'))) {
+          // Content-Type is a hint, not a fact: pinimg serves XML under a .jpg
+          // path on a 403, and an HLS playlist arrives as text/plain. Both are
+          // accepted here and judged by their bytes in sniff(), which is the
+          // only place that can tell a real video from a playlist.
+          if (blob.size > 0 && !/^text\/html/.test(blob.type)) {
             return blob;
           }
           lastErr = new Error('empty response');
@@ -1686,13 +1775,41 @@ class NyxTrawl {
     throw lastErr || new Error('no variant available');
   }
 
+  /**
+   * Which URLs to try, in order.
+   *
+   * For images this is the size ladder, because `originals` 403s for roughly a
+   * third of pins.
+   *
+   * For video it is the playlist problem: Pinterest usually publishes a pin
+   * video as an HLS `.m3u8`, which is a text file listing segment URLs and not a
+   * playable video at all. The same path nearly always exists as `.mp4`, so
+   * that is tried first and the playlist is only used if nothing better works —
+   * and when it is used, the pipeline refuses to save it rather than handing
+   * back a file that plays as silence.
+   */
+  candidatesFor(url) {
+    if (/\.m3u8(\?|$)/i.test(url) || /\/videos\//i.test(url)) {
+      const direct = [replaceExt(url, '.mp4'), replaceExt(url, '.m3u8')];
+      return [...new Set([...direct, url])];
+    }
+    return [url, ...this.fallbackSizes(url)];
+  }
+
+  /**
+   * Size variants to try, largest first.
+   *
+   * The order matters and was previously the declared list order, which meant a
+   * 564x variant could be attempted before the original was — spending a request
+   * to fetch something smaller than what we already had.
+   */
   fallbackSizes(url) {
     try {
       const u = new URL(url);
       const parts = u.pathname.split('/');
       const i = parts.findIndex(p => /\d+x/.test(p) || p === 'originals');
       if (i === -1) return [];
-      return ['736x', '564x', 'originals'].map(size => {
+      return ['originals', '736x', '564x'].map(size => {
         const copy = parts.slice();
         copy[i] = size;
         const v = new URL(u.toString());
@@ -2202,16 +2319,41 @@ class NyxTrawl {
     if (bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50) {
       return { ext: 'webp', mime: 'image/webp', lossy: true };
     }
+    if (bytes[0] === 0x1a && bytes[1] === 0x45 && bytes[2] === 0xdf && bytes[3] === 0xa3) {
+      return { ext: 'webm', mime: 'video/webm', lossy: true };
+    }
+
+    // 'ftyp' marks the ISO base media container, which is shared by MP4, MOV,
+    // 3GP, HEIF and AVIF. The brand four bytes later says which. These were
+    // once two separate checks and the first one won, so every MP4 was detected
+    // as AVIF and saved with the wrong extension.
     if (bytes[4] === 0x66 && bytes[5] === 0x74 && bytes[6] === 0x79 && bytes[7] === 0x70) {
-      return { ext: 'avif', mime: 'image/avif', lossy: true };
+      const brand = String.fromCharCode(bytes[8], bytes[9], bytes[10], bytes[11]);
+      if (/^(avif|avis)$/.test(brand)) return { ext: 'avif', mime: 'image/avif', lossy: true };
+      if (/^(heic|heix|hevc|hevx|mif1|msf1)$/.test(brand)) {
+        return { ext: 'heic', mime: 'image/heic', lossy: false };
+      }
+      if (brand === 'qt  ') return { ext: 'mov', mime: 'video/quicktime', lossy: true };
+      if (/^(3g|3gp)/i.test(brand)) return { ext: '3gp', mime: 'video/3gpp', lossy: true };
+      return { ext: 'mp4', mime: 'video/mp4', lossy: true };
+    }
+
+    // An HLS playlist. Not a video, and saving one is useless, so it is
+    // labelled honestly so the pipeline can reject it rather than pretend.
+    if (bytes[0] === 0x23 && bytes[1] === 0x45 && bytes[2] === 0x58 && bytes[3] === 0x54) {
+      return { ext: 'm3u8', mime: 'application/vnd.apple.mpegurl', lossy: true, playlist: true };
     }
     return { ext: 'bin', mime: 'application/octet-stream', lossy: true };
   }
 
   /** 'webp' -> 'image/webp', used when the user kept the original format. */
   extMime(ext) {
-    return { jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', webp: 'image/webp', gif: 'image/gif' }[ext]
-      || 'image/jpeg';
+    return {
+      jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', webp: 'image/webp',
+      gif: 'image/gif', heic: 'image/heic', avif: 'image/avif',
+      mp4: 'video/mp4', m4v: 'video/mp4', mov: 'video/quicktime', webm: 'video/webm',
+      m3u8: 'application/vnd.apple.mpegurl'
+    }[ext] || 'image/jpeg';
   }
 
   async sniffBlob(blob) {
