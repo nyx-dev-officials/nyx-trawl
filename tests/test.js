@@ -155,7 +155,10 @@ ok('csv has header + 5 rows', rowsArr.length === 6);
 ok('csv has source urls', csv.includes('id.pinterest.com'));
 ok('csv row has the same columns as the header', rowsArr[1].split('","').length === rowsArr[0].split('","').length);
 const cols = rowsArr[0].split('","').length;
-ok('csv has the documented 15 columns', cols === 15, cols + ' cols');
+// 15 image columns, plus 'via' and 'note' which explain how a GIF was preserved
+// and why a .ts needs a different player.
+ok('csv has the documented 17 columns', cols === 17, cols + ' cols');
+ok('csv explains where each file came from', /"via","note"/.test(rowsArr[0]), rowsArr[0]);
 
 console.log('\n[5] limits + filters');
 pv.clearSelection();

@@ -26,7 +26,7 @@ function method(name) {
 }
 
 const body = [
-  'fetchWithRetry', 'wait', 'measure', 'safeName', 'sniffBlob', 'candidatesFor', 'fallbackSizes',
+  'fetchWithRetry', 'wait', 'measure', 'safeName', 'sniffBlob', 'candidatesFor', 'fallbackSizes', 'assembleFromPlaylist', 'fetchText',
   'estimateSize', 'folderFor', 'folderName', 'runPipeline', 'buildCsv', 'saveViaAnchor',
   'saveBlob', 'fetchDirect', 'describe', 'toDataUrl', 'sendToWorker', 'noteLanding'
 ].map(method).join('\n');
@@ -74,6 +74,13 @@ globalThis.describeReply = describeReply;
 globalThis.FOLDER = FOLDER;
 globalThis.kindOf = kindOf;
 globalThis.replaceExt = replaceExt;
+
+globalThis.parseHlsPlaylist = new Function(
+  'return ' + /function parseHlsPlaylist\(([\s\S]*?)\n\}/.exec(src)[0] + ';'
+)();
+
+globalThis.HLS_MAX_SEGMENTS = 2000;
+globalThis.HLS_MAX_BYTES = 512 * 1024 * 1024;
 
 // The real static sniffer, lifted from the class so the harness can tell a GIF
 // from an MP4 from a photo.
@@ -149,8 +156,24 @@ const jpegBlob = (n) => fakeBlob(n, 'image/jpeg', JPEG_HEAD);
 const gifBlob = () => fakeBlob(2_400_000, 'image/gif', GIF_HEAD);
 // ISO base media with an isom brand, which is what an MP4 starts with.
 const mp4Blob = () => fakeBlob(8_100_000, 'video/mp4', MP4_HEAD);
-// #EXTM3U — an HLS playlist, not a video.
-const playlistBlob = () => fakeBlob(4_000, 'application/vnd.apple.mpegurl', M3U8_HEAD);
+// A master playlist naming two quality variants, lower first.
+const masterPlaylist =
+  '#EXTM3U\n#EXT-X-VERSION:3\n' +
+  '#EXT-X-STREAM-INF:BANDWIDTH=400000,RESOLUTION=480x854\nlo.m3u8\n' +
+  '#EXT-X-STREAM-INF:BANDWIDTH=2400000,RESOLUTION=1080x1920\nhi.m3u8\n';
+
+// A text file that is not an image at all.
+const textBlob = body => ({
+  size: body.length, type: 'application/vnd.apple.mpegurl',
+  slice: () => ({ arrayBuffer: async () => Uint8Array.from(M3U8_HEAD).buffer }),
+  arrayBuffer: async () => new TextEncoder().encode(body).buffer,
+  text: async () => body
+});
+
+const playlistBlob = () => textBlob(
+  '#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:4\n' +
+  '#EXTINF:4.0,\nseg0.ts\n#EXTINF:4.0,\nseg1.ts\n#EXT-X-ENDLIST\n'
+);
 
 (async () => {
   console.log('\n[1] a run large enough to hit the archive limit still finishes');
@@ -596,28 +619,93 @@ console.log('\n[15] a mixed board saves each kind as itself');
     && types.includes('image'), types.join(',') || (csv[0] || 'no csv').slice(0, 120));
 }
 
-console.log('\n[16] an HLS playlist is refused rather than saved');
+console.log('\n[16] an HLS playlist becomes a real, playable file');
 {
-  // Pinterest publishes most pin videos as .m3u8, which is a text file listing
-  // segments. Saving it looks like success and plays as nothing.
-  const added = [];
-  const RealZip = globalThis.NyxTrawlZip.ZipWriter;
-  globalThis.NyxTrawlZip.ZipWriter = class extends RealZip {
-    add(name, bytes) { added.push(name); return super.add(name, bytes); }
-  };
-  const pv = harness(async () => playlistBlob());
-  try {
-    await pv.runPipeline([
-      { id: 'd'.repeat(16), url: 'https://v1.pinimg.com/videos/d/d/dddddddd.m3u8', type: 'video', selected: true, order: 0, skipped: false }
-    ]);
-  } finally {
-    globalThis.NyxTrawlZip.ZipWriter = RealZip;
-  }
+  // Pinterest publishes most pin videos as .m3u8: a text file listing segments,
+  // not a video. Saving that looks like success and plays as nothing, so the
+  // segments are fetched and joined.
+  // A media playlist whose segments are raw MPEG-TS: every packet starts with
+  // the 0x47 sync byte.
+  const tsSegment = () => fakeBlob(2048, 'video/mp2t', [0x47, 0x40, 0x00, 0x10]);
+  const mediaPlaylist =
+    '#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:4\n' +
+    '#EXTINF:4.0,\nseg0.ts\n#EXTINF:4.0,\nseg1.ts\n#EXTINF:4.0,\nseg2.ts\n#EXT-X-ENDLIST\n';
 
-  const media = added.filter(n => !n.endsWith('.csv'));
-  ok('nothing was written', media.length === 0, media.join(','));
-  ok('it was counted as a failure', pv.failed.length === 1, `${pv.failed.length}`);
-  ok('and said why', /playlist/i.test(pv.failed[0]?.reason || ''), pv.failed[0]?.reason);
+  const writes = [];
+  const pv = harness(async url => {
+    if (/\.m3u8$/.test(url)) return textBlob(mediaPlaylist);
+    if (/\.ts$/.test(url)) return tsSegment();
+    return jpegBlob(1000);
+  });
+  // One pin means one file, not an archive, so this is the real write path.
+  pv.saveBlob = (rec, name) => { if (rec) writes.push({ name, rec }); };
+
+  await pv.runPipeline([
+    { id: 'd'.repeat(16), url: 'https://v1.pinimg.com/videos/d/d/dddddddd.m3u8', type: 'video', selected: true, order: 0, skipped: false, title: 'clip' }
+  ]);
+
+  ok('a file was produced', writes.length === 1, writes.map(w => w.name).join(','));
+  ok('with a video extension', /\.ts$|\.mp4$/.test(writes[0]?.name || ''), writes[0]?.name);
+  ok('it was counted as a save, not a failure', pv.failed.length === 0,
+    pv.failed.map(f => f.reason).join(';'));
+  ok('the record says how it was made', /segments/.test(writes[0]?.rec?.passthrough || ''),
+    writes[0]?.rec?.passthrough);
+  ok('it is typed as video', writes[0]?.rec?.type === 'video', writes[0]?.rec?.type);
+}
+
+console.log('\n[16b] a master playlist is followed to the best variant');
+{
+  const pv = harness(async () => jpegBlob(10));
+  const asked = [];
+  pv.fetchText = async url => { asked.push(url); return null; };
+
+  // Two qualities; the higher bandwidth one is the better video.
+  const r = await pv.assembleFromPlaylist(masterPlaylist, 'https://v1.pinimg.com/videos/aa/bb/hash.m3u8');
+  ok('it followed the master playlist', asked.length === 1, asked.join(','));
+  ok('and chose the highest bandwidth variant', /hi\.m3u8/.test(asked[0] || ''), asked[0]);
+  // A dead variant playlist is reported, not silently written out as an empty file.
+  ok('an unreadable variant is reported', typeof r.error === 'string' && r.error.length > 0, r.error);
+}
+
+console.log('\n[16c] a playlist with no segments fails with a reason');
+{
+  const pv = harness(async () => jpegBlob(10));
+  const r = await pv.assembleFromPlaylist('#EXTM3U\n#EXT-X-ENDLIST\n', 'https://x/a.m3u8');
+  ok('it is refused', typeof r.error === 'string', String(r.error));
+  ok('and the reason is specific', /no segments/.test(r.error || ''), r.error);
+}
+
+console.log('\n[16d] fragmented MP4 is recognised as browser-playable');
+{
+  const pv = harness(async () => jpegBlob(10));
+  // A playlist with an initialisation segment carrying an ftyp box: joining it
+  // to the fragments gives a playable fMP4, unlike raw transport streams.
+  const fmp4 = [
+    '#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-MAP:URI="init.mp4"\n',
+    '#EXTINF:4.0,\nfrag0.m4s\n#EXT-X-ENDLIST\n'
+  ].join('');
+  const init = fakeBlob(512, 'video/mp4', MP4_HEAD);
+  const frag = fakeBlob(4096, 'video/mp4', [0, 0, 0, 24, 0x66, 0x74, 0x79, 0x70, 0x6d, 0x6f, 0x6f, 0x66]);
+  pv.fetchBlob = async url => (/\.mp4$/.test(url) ? init : frag);
+
+  const r = await pv.assembleFromPlaylist(fmp4, 'https://x/v/init.mp4');
+  ok('it assembled something', !!r.bytes, String(r.error));
+  ok('named .mp4', r.ext === 'mp4', r.ext);
+  ok('and marked as browser-playable', r.browserPlayable === true);
+  ok('both the init and the fragment were fetched', r.segments === 1, String(r.segments));
+}
+
+console.log('\n[16e] MPEG-TS output is flagged, not passed off as universal');
+{
+  const pv = harness(async () => jpegBlob(10));
+  const ts = fakeBlob(2048, 'video/mp2t', [0x47, 0x40, 0x00, 0x10]);
+  pv.fetchBlob = async () => ts;
+  const r = await pv.assembleFromPlaylist(
+    '#EXTM3U\n#EXTINF:4.0,\na.ts\n#EXTINF:4.0,\nb.ts\n#EXT-X-ENDLIST\n', 'https://x/v/a.m3u8');
+  ok('it is a .ts', r.ext === 'ts', r.ext);
+  // Honest, not a failure: a .ts is a genuine video, just not a browser one.
+  ok('but not claimed to be browser-playable', r.browserPlayable === false);
+  ok('both segments were joined', r.segments === 2, String(r.segments));
 }
 
 console.log('\n[17] a video is looked for as an mp4, not just as a playlist');

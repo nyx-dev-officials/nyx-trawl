@@ -47,6 +47,60 @@ const FOLDER = 'NyxTrawl';
 const VIDEO_EXTS = new Set(['mp4', 'm4v', 'mov', 'webm']);
 const ANIMATED_EXTS = new Set(['gif']);
 
+/**
+ * Bounds on HLS assembly, so a pathological playlist cannot run away.
+ * A pin video is a few MB; anything past this is not what we were asked for.
+ */
+const HLS_MAX_SEGMENTS = 2000;
+const HLS_MAX_BYTES = 512 * 1024 * 1024;
+
+/**
+ * Reads an HLS playlist.
+ *
+ * Pinterest serves video this way: a master playlist naming a few quality
+ * variants, each of which is a media playlist naming byte ranges to download.
+ * Neither is a video file — saving one gives you a text file that plays as
+ * nothing. To produce something playable the segments have to be fetched and
+ * joined, which is what the caller does with this.
+ *
+ * Returns null for anything that is not a playlist, and handles the two shapes
+ * a playlist can be: a master (with EXT-X-STREAM-INF) and a media playlist.
+ */
+function parseHlsPlaylist(text, baseUrl) {
+  if (typeof text !== 'string' || !/#EXTM3U/.test(text)) return null;
+  const lines = text.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+  const resolve = ref => {
+    try { return new URL(ref, baseUrl).toString(); } catch { return null; }
+  };
+
+  let init = null;
+  const segments = [];
+  const variants = [];
+  let bandwidth = 0;
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (line.startsWith('#EXT-X-MAP:')) {
+      const m = /URI="([^"]+)"/.exec(line);
+      if (m) init = resolve(m[1]);
+    } else if (line.startsWith('#EXT-X-STREAM-INF:')) {
+      // The variant's URL is the next non-comment line.
+      bandwidth = Number(/BANDWIDTH=(\d+)/.exec(line)?.[1] || 0);
+      const next = lines.slice(i + 1).find(l => !l.startsWith('#'));
+      if (next) {
+        const u = resolve(next);
+        if (u) variants.push({ url: u, bandwidth });
+        i = lines.indexOf(next, i + 1);
+      }
+    } else if (!line.startsWith('#')) {
+      const u = resolve(line);
+      if (u) segments.push(u);
+    }
+  }
+
+  return { init, segments, variants };
+}
+
 /** Swaps a URL's file extension, leaving any query string alone. */
 function replaceExt(url, ext) {
   try {
@@ -1553,24 +1607,37 @@ class NyxTrawl {
           this.failed.push(rec);
         } else {
           let ext = r.sniffed.ext;
+          let out = r.blob;
+          let kind = kindOf(ext, r.sniffed.playlist);
 
-          // What the bytes actually are, not what the DOM claimed. Pinterest
-          // marks some video pins as plain images, and a GIF that is labelled
-          // an image must not be re-encoded either way.
-          const kind = kindOf(ext, r.sniffed.playlist);
           rec.type = kind;
           rec.actualKb = Math.round(r.blob.size / 1024);
 
-          // An HLS playlist is a text file listing segments, not a video.
-          // Saving it would look like success and play as nothing.
+          // An HLS playlist is a text file listing segments, not a video. Saved
+          // as-is it looks like success and plays as nothing, so it is
+          // assembled into a real file and then falls through the normal write
+          // path below.
           if (r.sniffed.playlist) {
-            rec.reason = 'only an HLS playlist was published, not a video file';
-            this.failed.push(rec);
-            this.updateProgress(i + 1, n, saved, performance.now() - t0, bytes);
-            continue;
+            const built = await this.assembleFromPlaylist(await r.blob.text(), rec.url);
+            if (built.error) {
+              rec.reason = built.error;
+              this.failed.push(rec);
+              this.updateProgress(i + 1, n, saved, performance.now() - t0, bytes);
+              continue;
+            }
+            out = built.bytes;
+            ext = built.ext;
+            kind = 'video';
+            rec.type = 'video';
+            rec.viaHls = true;
+            rec.segments = built.segments;
+            rec.realWidth = rec.width;
+            rec.realHeight = rec.height;
+            rec.actualKb = Math.round(r.blob.size / 1024);
+            if (!built.browserPlayable) {
+              rec.note = 'saved as MPEG-TS — plays in VLC or mpv, not in a browser';
+            }
           }
-
-          let out = r.blob;
 
           // Only stills go through the canvas. A GIF re-encoded to WebP loses
           // every frame but one, and an MP4 cannot be decoded as an image at
@@ -1606,7 +1673,9 @@ class NyxTrawl {
             // Says why, so the summary can explain itself instead of the user
             // wondering why Enhance "did nothing" on this pin.
             rec.passthrough = kind === 'gif' ? 'gif kept as-is to preserve animation'
-              : kind === 'video' ? 'video copied without re-encoding'
+              : kind === 'video' ? (rec.viaHls
+                ? `assembled from ${rec.segments} HLS segments`
+                : 'video copied without re-encoding')
               : 'kept as the original format';
           }
           rec.ext = ext;
@@ -1679,6 +1748,10 @@ class NyxTrawl {
       const bits = [`${saved} of ${n} saved`, fmtBytes(bytes)];
       if (tally.video) bits.push(`${tally.video} video`);
       if (tally.gif) bits.push(`${tally.gif} gif`);
+      // A .ts is a real video that a browser will not open, so it is called out
+      // here rather than being left for the user to discover.
+      const ts = manifest.filter(m => m.rec?.ext === 'ts').length;
+      if (ts) bits.push(`${ts} need VLC or mpv`);
       if (this.settings.sizeTarget) {
         bits.push(`budget ${fmtBytes(this.settings.sizeTarget * 1024)}`);
         if (scaled) bits.push(`${scaled} reduced to fit`);
@@ -1803,6 +1876,97 @@ class NyxTrawl {
    * 564x variant could be attempted before the original was — spending a request
    * to fetch something smaller than what we already had.
    */
+  /**
+   * Turns an HLS playlist into a file that actually plays.
+   *
+   * A master playlist is followed once, to the highest-bandwidth variant, then
+   * that variant's segments are fetched and joined in order. Two shapes come
+   * out, and they are not equally useful:
+   *
+   *  - fragmented MP4, when the playlist carries an EXT-X-MAP initialisation
+   *    segment. Joining the init segment to the fragments gives a playable
+   *    fragmented MP4, and Chrome will play it.
+   *  - MPEG-TS, when the segments are raw transport streams. Joining them
+   *    produces a .ts file, which VLC and mpv play but a browser will not. The
+   *    extension reports this rather than handing over a file that silently
+   *    refuses to open.
+   *
+   * Remuxing TS to a progressive MP4 in the browser would mean parsing
+   * transport packets and rebuilding a moov atom, which is not something to
+   * attempt here.
+   */
+  async assembleFromPlaylist(text, baseUrl) {
+    const master = parseHlsPlaylist(text, baseUrl);
+    if (!master) return { error: 'not a playlist' };
+
+    let list = master;
+    if (master.variants.length) {
+      // Highest bandwidth is the best quality offered. Without this, joining the
+      // segments of whichever variant happened to be listed first gives you a
+      // 240p video and no way to tell.
+      const best = master.variants.reduce((a, b) => (b.bandwidth > a.bandwidth ? b : a));
+      const res = await this.fetchText(best.url);
+      if (!res) return { error: 'could not read the variant playlist' };
+      list = parseHlsPlaylist(res, best.url) || { init: null, segments: [] };
+    }
+
+    if (!list.segments.length) return { error: 'the playlist listed no segments' };
+    if (list.segments.length > HLS_MAX_SEGMENTS) {
+      return { error: `playlist has ${list.segments.length} segments, refusing to assemble` };
+    }
+
+    const parts = [];
+    let total = 0;
+
+    if (list.init) {
+      const init = await this.fetchBlob(list.init, []);
+      if (!init) return { error: 'could not fetch the initialisation segment' };
+      parts.push(new Uint8Array(await init.arrayBuffer()));
+      total += init.size;
+    }
+
+    // Sequential on purpose. Segments are ordered in the playlist and have to be
+    // joined in that order; parallel fetching would need a reorder buffer and
+    // buys nothing, since the whole file is assembled in memory anyway.
+    for (const url of list.segments) {
+      if (this.abortController?.signal.aborted) return { error: 'aborted' };
+      const seg = await this.fetchBlob(url, []);
+      if (!seg) return { error: 'a segment could not be fetched' };
+      const bytes = new Uint8Array(await seg.arrayBuffer());
+      parts.push(bytes);
+      total += bytes.length;
+      if (total > HLS_MAX_BYTES) return { error: 'assembled video would exceed 512 MB' };
+    }
+
+    // Decide the extension from the bytes we actually got, not from the URL.
+    const head = parts[0];
+    const isFmp4 = head && head.length > 12 &&
+      String.fromCharCode(head[4], head[5], head[6], head[7]) === 'ftyp';
+    const isTs = head && head[0] === 0x47;
+
+    return {
+      bytes: new Blob(parts, { type: isFmp4 ? 'video/mp4' : 'video/mp2t' }),
+      ext: isFmp4 ? 'mp4' : 'ts',
+      // A .ts is a real video but only some players will open it, so the user
+      // is told instead of discovering it.
+      browserPlayable: isFmp4,
+      segments: list.segments.length
+    };
+  }
+
+  async fetchText(url) {
+    try {
+      const res = await fetch(url, {
+        signal: this.abortController?.signal,
+        referrerPolicy: 'no-referrer'
+      });
+      if (!res.ok) return null;
+      return await res.text();
+    } catch {
+      return null;
+    }
+  }
+
   fallbackSizes(url) {
     try {
       const u = new URL(url);
@@ -1869,9 +2033,12 @@ class NyxTrawl {
 
 
   buildCsv(results) {
+    // 'via' and 'note' are here because a .ts file in a folder of .webp is
+    // otherwise inexplicable weeks later, and the note says which player it
+    // needs.
     const head = ['index', 'filename', 'title', 'type', 'width', 'height',
       'real_width', 'real_height', 'size_kb', 'source_kb', 'quality', 'reduced_to_fit', 'over_budget',
-      'source_url', 'image_url'];
+      'via', 'note', 'source_url', 'image_url'];
     const esc = v => `"${String(v ?? '').replace(/"/g, '""')}"`;
     const rows = results.map((r, i) => {
       const rec = r.rec;
@@ -1884,6 +2051,8 @@ class NyxTrawl {
         rec.savedQuality || '',
         rec.wasScaled ? (rec.scale || '').toFixed(2) : '',
         rec.overBudget ? 'yes' : '',
+        rec.passthrough || rec.viaHls ? (rec.viaHls ? `hls ${rec.segments} segments` : 'copied') : '',
+        rec.note || '',
         rec.sourceUrl, rec.url
       ].map(esc).join(',');
     });

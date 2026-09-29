@@ -56,13 +56,45 @@ Two suites need Chrome, launched through Puppeteer from the parent directory:
 ```bash
 cd ..
 node nyx-trawl/tests/test_layout.js
-node nyx-trawl/tests/bench.js           # where the time actually goes
-node nyx-trawl/tests/bench-upscale.js   # cost of the upscale floor
+node nyx-trawl/tests/bench.js            # where the time actually goes
+node nyx-trawl/tests/bench-upscale.js    # cost of the upscale floor
+```
+
+And two verify the video path against real media, which needs `ffmpeg` on `PATH`:
+
+```bash
+node nyx-trawl/tests/verify-hls.js       # builds real HLS streams, ffprobes the join
+node nyx-trawl/tests/verify-playable.js  # asks Chrome whether it can play the result
 ```
 
 `tests/ui-review.html` is a static fixture for looking at the bar without a
 Pinterest tab. Run `node tests/sync-fixture.js` after changing the bar markup,
 because the fixture is a copy and will otherwise drift.
+
+## Video, and what "it works" means
+
+Pinterest serves pin video as HLS: a `.m3u8` playlist listing byte ranges to
+download. Saving that file gives you a text file that plays as nothing, so the
+extension follows the playlist, picks the highest-bandwidth variant, fetches
+every segment and joins them into a real video.
+
+Two things come out, and they are not equally useful:
+
+| Source | Output | Chrome | Other players |
+|---|---|---|---|
+| Fragmented MP4 (EXT-X-MAP) | `.mp4` | yes | yes |
+| Raw MPEG-TS | `.ts` | **no** | VLC, mpv |
+
+Both are verified rather than assumed: `verify-hls.js` generates real streams
+with ffmpeg and probes the joined output to confirm it decodes at the right
+duration, and `verify-playable.js` opens both in Chrome and checks the
+extension's claim about each. A `.ts` is a genuine video, just not a browser
+one, so the summary counts them and the CSV says why.
+
+Remuxing MPEG-TS into a progressive MP4 in the browser would mean parsing
+transport packets and rebuilding a moov atom. That is not attempted here, and
+the extension would rather tell you a file needs VLC than hand you something
+that appears to have downloaded and will not open.
 
 ## How a save happens
 
