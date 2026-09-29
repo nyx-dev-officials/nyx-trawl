@@ -1,0 +1,952 @@
+/* ============================================================
+   Nyx Trawl
+
+   Design intent: a tool that stays out of the way of the images
+   it is selecting. Flat opaque surfaces, one accent (Pinterest's
+   own red, because the subject is Pinterest), hairline structure
+   instead of shadow, and numbers set in tabular figures so counts
+   do not jitter while scanning.
+   ============================================================ */
+
+:root {
+  --pv-accent: #e60023;
+  --pv-accent-ink: #ffffff;
+
+  /* warm-neutral ramp, not tinted near-black */
+  --pv-000: #ffffff;
+  --pv-050: #f7f7f5;
+  --pv-100: #ececea;
+  --pv-200: #d9d9d5;
+  --pv-300: #a8a8a2;
+  --pv-400: #6e6e68;
+  --pv-500: #45453f;
+  --pv-600: #26261f;
+
+  --pv-surface: var(--pv-000);
+  --pv-raise: var(--pv-050);
+  --pv-line: var(--pv-200);
+  --pv-line-soft: var(--pv-100);
+  --pv-fg: var(--pv-600);
+  --pv-fg-2: var(--pv-400);
+  --pv-fg-3: var(--pv-300);
+
+  /* radii: deliberately NOT uniform — the bar is docked, so it is square-ish;
+     controls get one small radius; overlays get one larger one */
+  --r-ctl: 3px;
+  --r-bar: 4px;
+  --r-float: 8px;
+
+  --ease: cubic-bezier(0.2, 0, 0.2, 1);
+  --t: 120ms;
+  --font: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+}
+
+[data-pv-theme="dark"] {
+  --pv-accent: #ff2d55;
+  --pv-000: #1a1a19;
+  --pv-050: #212120;
+  --pv-100: #2b2b29;
+  --pv-200: #3a3a37;
+  --pv-300: #6b6b65;
+  --pv-400: #96968e;
+  --pv-500: #c2c2b8;
+  --pv-600: #f0f0ea;
+
+  --pv-fg: var(--pv-600);
+  --pv-fg-2: var(--pv-400);
+  --pv-fg-3: var(--pv-300);
+}
+
+* { box-sizing: border-box; }
+
+body.pv-selecting [data-test-id="pin"] a { pointer-events: none; }
+
+/* ==================== per-pin controls ==================== */
+
+.pv-check {
+  position: absolute;
+  top: 10px;
+  left: 10px;
+  z-index: 900;
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  background: var(--pv-000);
+  border: 1.5px solid var(--pv-200);
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  opacity: 0;
+  pointer-events: none;
+  transform: scale(0.8);
+  transition: opacity var(--t) var(--ease), transform var(--t) var(--ease),
+    background var(--t) ease, border-color var(--t) ease;
+}
+
+body.pv-selecting [data-test-id="pin"]:hover .pv-check,
+.pv-check:focus-visible,
+.pv-check.is-on {
+  opacity: 1;
+  pointer-events: auto;
+  transform: scale(1);
+}
+
+.pv-check:hover { transform: scale(1.1); }
+.pv-check:focus-visible { outline: 2px solid var(--pv-accent); outline-offset: 2px; }
+.pv-check.is-on { background: var(--pv-accent); border-color: var(--pv-accent); }
+
+.pv-check::after {
+  content: "";
+  width: 10px;
+  height: 5px;
+  border-left: 2px solid var(--pv-accent-ink);
+  border-bottom: 2px solid var(--pv-accent-ink);
+  transform: rotate(-45deg) scale(0);
+  transition: transform var(--t) var(--ease);
+  margin-top: -2px;
+}
+
+.pv-check.is-on::after { transform: rotate(-45deg) scale(1); }
+
+.pv-badge {
+  position: absolute;
+  top: 12px;
+  right: 10px;
+  z-index: 900;
+  min-width: 20px;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: 10px;
+  background: var(--pv-accent);
+  color: var(--pv-accent-ink);
+  font: 700 11px/20px var(--font);
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+  pointer-events: none;
+}
+
+/* ==================== the bar ==================== */
+
+/* ============================================================
+   Nyx Trawl
+
+   Design intent: a tool that stays out of the way of the images it
+   selects. Flat opaque surfaces, one accent (Pinterest's own red),
+   hairline structure instead of shadow, and tabular figures so counts
+   do not jitter while scanning.
+
+   Red means exactly one thing: something is selected. The collect
+   action is secondary and wears the neutral, so the primary button
+   is the only heavy thing on screen.
+   ============================================================ */
+
+/* The bar is a fixed strip so the second row lays out predictably. Left to
+   shrink-to-fit it wrapped at an unpredictable width. */
+#pv-bar {
+  position: fixed;
+  left: 50%;
+  bottom: 18px;
+  transform: translateX(-50%);
+  z-index: 10001;
+  /* Column, because the bar holds two rows. Left as row, the primary row and
+     the secondary row sat side by side and ran off the side of the screen. */
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 0;
+  padding: 5px;
+  /* Wide enough that the second row stays on one line. It needs 981px at 12px
+     labels, and 981px more again when the retry counter appears, which is why
+     the cap is not tighter and why the retry button writes only its own span. */
+  width: min(1060px, calc(100vw - 20px));
+  background: var(--pv-surface);
+  border: 1px solid var(--pv-line);
+  border-radius: var(--r-bar);
+  font: 500 13px var(--font);
+  color: var(--pv-fg);
+  box-shadow: 0 1px 0 var(--pv-line-soft), 0 8px 28px rgba(0, 0, 0, 0.1);
+  animation: pv-rise 180ms var(--ease);
+}
+
+@keyframes pv-rise {
+  from { opacity: 0; transform: translate(-50%, 10px); }
+  to { opacity: 1; transform: translate(-50%, 0); }
+}
+
+.pv-mode {
+  width: 32px;
+  height: 32px;
+  flex: 0 0 auto;
+  border: 0;
+  border-radius: var(--r-ctl);
+  background: transparent;
+  color: var(--pv-fg-3);
+  cursor: pointer;
+  display: grid;
+  place-items: center;
+  transition: color var(--t) ease, background var(--t) ease;
+}
+
+.pv-mode:hover { color: var(--pv-fg); background: var(--pv-raise); }
+.pv-mode:focus-visible { outline: 2px solid var(--pv-fg); outline-offset: -2px; }
+.pv-mode.is-on { background: var(--pv-accent); color: var(--pv-accent-ink); }
+
+.pv-counts {
+  display: flex;
+  align-items: baseline;
+  gap: 4px;
+  padding: 0 10px 0 4px;
+  font-size: 12px;
+  color: var(--pv-fg-2);
+  white-space: nowrap;
+  flex: 0 0 auto;
+}
+
+.pv-counts b {
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--pv-fg);
+  font-variant-numeric: tabular-nums;
+}
+
+.pv-counts i {
+  width: 1px;
+  height: 12px;
+  background: var(--pv-line);
+  margin: 0 4px;
+  align-self: center;
+}
+
+/* Secondary: needed to get more pins, not the reason you opened the tool. */
+.pv-cta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+  height: 32px;
+  border: 1px solid var(--pv-line);
+  border-radius: var(--r-ctl);
+  background: transparent;
+  color: var(--pv-fg-2);
+  font: 600 12.5px var(--font);
+  padding: 0 11px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: color var(--t) ease, background var(--t) ease, border-color var(--t) ease;
+}
+
+.pv-cta:hover { color: var(--pv-fg); background: var(--pv-raise); border-color: var(--pv-300); }
+.pv-cta:focus-visible { outline: 2px solid var(--pv-fg); outline-offset: 1px; }
+.pv-cta.is-busy { color: var(--pv-accent); border-color: var(--pv-accent); animation: pv-blink 1.1s steps(1, end) infinite; }
+
+@keyframes pv-blink { 0%, 60% { opacity: 1; } 61%, 100% { opacity: 0.5; } }
+
+/* Primary: the one heavy element. */
+.pv-primary {
+  flex: 0 0 auto;
+  height: 32px;
+  border: 0;
+  border-radius: var(--r-ctl);
+  background: var(--pv-600);
+  color: var(--pv-000);
+  font: 700 12.5px var(--font);
+  padding: 0 14px;
+  cursor: pointer;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+  transition: opacity var(--t) ease, transform 90ms var(--ease);
+}
+
+.pv-primary:hover:not(:disabled) { opacity: 0.86; }
+.pv-primary:active:not(:disabled) { transform: scale(0.98); }
+.pv-primary:focus-visible { outline: 2px solid var(--pv-fg); outline-offset: 2px; }
+.pv-primary:disabled {
+  background: var(--pv-raise);
+  color: var(--pv-fg-3);
+  cursor: not-allowed;
+}
+
+/* The icon-only .pv-i block that used to live here is gone. It set
+   `width: 30px; display: grid`, which silently overrode the two-tier bar's
+   labelled buttons and forced their text out of a 30px box. .pv-tail went with
+   it: the retry and theme controls now live in the second row. */
+
+/* The retry counter sits tight against its icon, and the button stays
+   icon-width so showing it cannot reflow the whole row. */
+.pv-i-retry [data-pv-retry-n] {
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+  min-width: 6px;
+  text-align: left;
+}
+
+.pv-i-retry { color: #dc2626; }
+.pv-i-retry:hover { color: #fff; background: #dc2626; }
+[data-pv-theme="dark"] .pv-i-retry { color: #ff6b6b; }
+.pv-i-retry[hidden] { display: none; }
+
+/* ==================== two-tier bar ==================== */
+
+/*
+ * Everything is visible, in two rows, so no action costs a click to find.
+ * The old overflow menu meant clicking the three dots just to see what was
+ * there, then clicking again to use it.
+ */
+
+.pv-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+/* The primary row carries the counts and the download button, which should
+   hug their content; the secondary row is a strip of equal-weight chips that
+   fills the width. */
+.pv-row-main { justify-content: flex-start; }
+
+.pv-row-alt {
+  gap: 4px;
+  flex-wrap: wrap;
+  row-gap: 4px;
+  padding-top: 6px;
+  margin-top: 6px;
+  border-top: 1px solid var(--pv-line-soft);
+}
+
+/* `stretch` collapses to nothing once the row wraps, which is what left the
+   separators looking like stray punctuation. A fixed height is stable either
+   way. */
+.pv-sep {
+  width: 1px;
+  height: 16px;
+  align-self: center;
+  flex: 0 0 auto;
+  margin: 0 3px;
+  background: var(--pv-line-soft);
+}
+
+.pv-i {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: var(--r-ctl);
+  background: transparent;
+  color: var(--pv-fg-2);
+  font: 500 12px var(--font);
+  white-space: nowrap;
+  cursor: pointer;
+  transition: color var(--t) ease, background var(--t) ease;
+}
+
+.pv-i span { line-height: 1; }
+.pv-i svg { flex: 0 0 auto; }
+.pv-i:hover:not(:disabled) { color: var(--pv-fg); background: var(--pv-raise); }
+.pv-i:focus-visible { outline: 2px solid var(--pv-fg); outline-offset: -2px; }
+
+/* Required, not defensive. The UA rule for [hidden] is display:none at the
+   lowest specificity, so `display: inline-flex` on .pv-i beat it and Retry was
+   permanently visible with nothing to retry. */
+.pv-i[hidden] { display: none; }
+
+/* Undo is disabled with nothing to undo, and greyed-out beats invisible for
+   explaining why the control will not respond. */
+.pv-i:disabled { opacity: 0.35; cursor: not-allowed; }
+
+/* The enhance toggle is the one control whose state has to be readable at a
+   glance, so it reads as a pressed button rather than as another label. */
+.pv-m-toggle[aria-pressed="true"] {
+  background: var(--pv-600);
+  color: var(--pv-000);
+}
+
+.pv-m-danger:hover {
+  background: rgba(220, 38, 38, 0.08);
+  color: #dc2626;
+}
+
+.pv-filters {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding-top: 6px;
+  margin-top: 6px;
+  border-top: 1px solid var(--pv-line-soft);
+}
+
+/* Type filters now sit inline in the bar, so they match the .pv-i sizing
+   rather than the wider menu rows they were styled for. */
+.pv-m-f {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 8px;
+  border-radius: var(--r-ctl);
+  font-size: 12px;
+  color: var(--pv-fg-2);
+  cursor: pointer;
+  transition: background var(--t) ease, color var(--t) ease;
+}
+
+.pv-m-f:hover { background: var(--pv-raise); color: var(--pv-fg); }
+.pv-m-f input { accent-color: var(--pv-accent); margin: 0; width: 13px; height: 13px; cursor: pointer; }
+
+/* ==================== floating status ==================== */
+
+/* Bar is 44px tall at bottom:18px, so anything docked above it starts at
+   18 + 44 + 10 = 72. The continue prompt sits a further 12px up so the two
+   never overlap when a chunk boundary lands mid-download. */
+#pv-collect,
+#pv-progress {
+  position: fixed;
+  left: 50%;
+  bottom: 72px;
+  transform: translateX(-50%);
+  z-index: 10002;
+  width: min(92vw, 400px);
+  padding: 12px 14px;
+  background: var(--pv-surface);
+  border: 1px solid var(--pv-line);
+  border-radius: var(--r-float);
+  font: 500 13px var(--font);
+  color: var(--pv-fg);
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.12);
+  animation: pv-in 160ms var(--ease);
+}
+
+@keyframes pv-in {
+  from { opacity: 0; transform: translate(-50%, 6px); }
+  to { opacity: 1; transform: translate(-50%, 0); }
+}
+
+.pv-c-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12.5px;
+  margin-bottom: 8px;
+}
+
+.pv-c-head b { font-variant-numeric: tabular-nums; }
+
+.pv-c-stop {
+  border: 1px solid var(--pv-line);
+  border-radius: var(--r-ctl);
+  background: transparent;
+  color: var(--pv-fg-2);
+  font: 600 11.5px var(--font);
+  padding: 4px 9px;
+  cursor: pointer;
+}
+
+.pv-c-stop:hover { color: var(--pv-accent); border-color: var(--pv-accent); }
+
+/* meter scales on the compositor only */
+.pv-meter {
+  height: 3px;
+  background: var(--pv-line-soft);
+  border-radius: 2px;
+  overflow: hidden;
+}
+
+.pv-meter i {
+  display: block;
+  height: 100%;
+  width: 100%;
+  background: var(--pv-accent);
+  transform: scaleX(0);
+  transform-origin: left center;
+  transition: transform 180ms var(--ease);
+}
+
+.pv-c-text {
+  margin: 7px 0 0;
+  font-size: 11.5px;
+  color: var(--pv-fg-2);
+  font-variant-numeric: tabular-nums;
+}
+
+/* ==================== continue prompt ==================== */
+
+#pv-continue {
+  position: fixed;
+  left: 50%;
+  bottom: 72px;
+  transform: translateX(-50%);
+  z-index: 10004;
+  text-align: center;
+  width: min(92vw, 340px);
+  padding: 16px 18px;
+  background: var(--pv-surface);
+  border: 1px solid var(--pv-line);
+  border-radius: var(--r-float);
+  box-shadow: 0 12px 40px rgba(0, 0, 0, 0.2);
+  font: 500 13px var(--font);
+  color: var(--pv-fg);
+  animation: pv-rise 160ms var(--ease);
+}
+
+.pv-k-count { margin: 0; font-size: 13px; color: var(--pv-fg-2); }
+.pv-k-count b { font-size: 22px; color: var(--pv-fg); font-variant-numeric: tabular-nums; }
+.pv-k-q { margin: 2px 0 14px; font-size: 14px; }
+
+.pv-k-acts { display: flex; gap: 6px; justify-content: center; }
+
+.pv-k-acts button,
+.pv-k-abort {
+  border: 1px solid var(--pv-line);
+  border-radius: var(--r-ctl);
+  background: transparent;
+  color: var(--pv-fg);
+  font: 600 12.5px var(--font);
+  padding: 8px 14px;
+  cursor: pointer;
+  transition: background var(--t) ease, border-color var(--t) ease, color var(--t) ease;
+}
+
+.pv-k-yes { background: var(--pv-accent) !important; border-color: var(--pv-accent) !important; color: var(--pv-accent-ink) !important; }
+.pv-k-yes:hover { filter: brightness(0.93); }
+.pv-k-no:hover { background: var(--pv-raise); }
+.pv-k-abort { margin-top: 8px; border: 0; color: var(--pv-fg-3); font-size: 11.5px; padding: 4px 8px; }
+.pv-k-abort:hover { color: var(--pv-accent); }
+
+/* ==================== toast ==================== */
+
+#pv-toast {
+  position: fixed;
+  left: 50%;
+  /* clears the progress card (72px + ~70px tall) */
+  bottom: 152px;
+  transform: translate(-50%, 4px);
+  z-index: 10003;
+  padding: 7px 13px;
+  background: var(--pv-600);
+  color: var(--pv-000);
+  border-radius: var(--r-ctl);
+  font: 600 12px var(--font);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 140ms ease, transform 140ms var(--ease);
+  max-width: min(92vw, 460px);
+  text-align: center;
+}
+
+#pv-toast.is-on { opacity: 1; transform: translate(-50%, 0); }
+
+/* ==================== list panel ==================== */
+
+#pv-panel {
+  position: fixed;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: 344px;
+  z-index: 10005;
+  display: flex;
+  flex-direction: column;
+  background: var(--pv-surface);
+  border-left: 1px solid var(--pv-line);
+  font: 400 13px var(--font);
+  color: var(--pv-fg);
+  animation: pv-side 180ms var(--ease);
+}
+
+@keyframes pv-side {
+  from { transform: translateX(100%); }
+  to { transform: translateX(0); }
+}
+
+#pv-panel header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--pv-line-soft);
+}
+
+.pv-p-search {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 8px;
+  background: var(--pv-raise);
+  border: 1px solid transparent;
+  border-radius: var(--r-ctl);
+  color: var(--pv-fg-3);
+}
+
+.pv-p-search:focus-within { border-color: var(--pv-fg-3); }
+
+.pv-p-search input {
+  flex: 1;
+  border: 0;
+  background: transparent;
+  font: 400 12.5px var(--font);
+  color: var(--pv-fg);
+  outline: none;
+  min-width: 0;
+}
+
+#pv-panel header > button,
+.pv-p-tools button,
+#pv-panel footer button {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border: 1px solid var(--pv-line);
+  border-radius: var(--r-ctl);
+  background: transparent;
+  color: var(--pv-fg-2);
+  font: 500 11.5px var(--font);
+  padding: 5px 8px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: color var(--t) ease, background var(--t) ease, border-color var(--t) ease;
+}
+
+#pv-panel header > button:hover,
+.pv-p-tools button:hover,
+#pv-panel footer button:hover { color: var(--pv-fg); background: var(--pv-raise); }
+
+.pv-p-tools {
+  display: flex;
+  gap: 5px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--pv-line-soft);
+}
+
+.pv-p-tools select {
+  flex: 1;
+  border: 1px solid var(--pv-line);
+  border-radius: var(--r-ctl);
+  background: transparent;
+  color: var(--pv-fg);
+  font: 400 11.5px var(--font);
+  padding: 5px 6px;
+  cursor: pointer;
+}
+
+.pv-p-sum {
+  padding: 6px 12px;
+  font-size: 11px;
+  color: var(--pv-fg-3);
+  font-variant-numeric: tabular-nums;
+  border-bottom: 1px solid var(--pv-line-soft);
+  min-height: 12px;
+}
+
+.pv-p-list { flex: 1; overflow-y: auto; padding: 4px 6px; }
+
+.pv-p-empty {
+  text-align: center;
+  color: var(--pv-fg-3);
+  font-size: 12.5px;
+  line-height: 1.7;
+  padding: 48px 20px;
+  margin: 0;
+}
+
+.pv-p-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  padding: 7px 6px;
+  border-radius: var(--r-ctl);
+  cursor: pointer;
+  transition: background var(--t) ease;
+}
+
+.pv-p-item:hover { background: var(--pv-raise); }
+.pv-p-item:focus-visible { outline: 2px solid var(--pv-accent); outline-offset: -2px; }
+
+.pv-p-item img {
+  width: 72px;
+  height: 72px;
+  object-fit: cover;
+  border-radius: 2px;
+  flex: 0 0 auto;
+  background: var(--pv-raise);
+  cursor: zoom-in;
+}
+
+.pv-p-meta { flex: 1; min-width: 0; }
+
+.pv-p-title {
+  margin: 0 0 3px;
+  font-size: 12.5px;
+  line-height: 1.35;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.pv-p-line {
+  margin: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--pv-fg-2);
+  font-variant-numeric: tabular-nums;
+}
+
+.pv-t-image, .pv-t-video, .pv-t-gif {
+  text-transform: uppercase;
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.4px;
+  padding: 1px 4px;
+  border-radius: 2px;
+  background: var(--pv-raise);
+  color: var(--pv-fg-2);
+}
+
+.pv-t-video { background: rgba(230, 0, 35, 0.12); color: var(--pv-accent); }
+.pv-t-gif { background: rgba(5, 150, 105, 0.14); color: #059669; }
+[data-pv-theme="dark"] .pv-t-gif { color: #34d399; }
+
+.pv-p-n { margin-left: auto; color: var(--pv-fg-3); }
+
+.pv-p-ops { display: flex; flex-direction: column; gap: 3px; opacity: 0; transition: opacity var(--t) ease; }
+.pv-p-item:hover .pv-p-ops, .pv-p-item:focus-within .pv-p-ops { opacity: 1; }
+
+.pv-p-ops button {
+  border: 0;
+  background: transparent;
+  color: var(--pv-fg-3);
+  cursor: pointer;
+  padding: 2px;
+  display: grid;
+  place-items: center;
+}
+
+.pv-p-ops button:hover { color: var(--pv-fg); }
+
+#pv-panel footer {
+  display: flex;
+  gap: 5px;
+  padding: 9px 12px;
+  border-top: 1px solid var(--pv-line-soft);
+}
+
+#pv-panel footer button { flex: 1; justify-content: center; }
+
+/* ==================== help ==================== */
+
+#pv-help {
+  position: fixed;
+  inset: 0;
+  z-index: 10006;
+  display: grid;
+  place-items: center;
+  background: rgba(0, 0, 0, 0.4);
+  animation: pv-fade 140ms ease;
+}
+
+@keyframes pv-fade { from { opacity: 0; } to { opacity: 1; } }
+
+.pv-h-card {
+  width: min(92vw, 360px);
+  background: var(--pv-surface);
+  border: 1px solid var(--pv-line);
+  border-radius: var(--r-float);
+  overflow: hidden;
+  box-shadow: 0 16px 48px rgba(0, 0, 0, 0.24);
+}
+
+.pv-h-card header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--pv-line-soft);
+}
+
+.pv-h-card h2 { margin: 0; font-size: 13.5px; font-weight: 700; }
+
+.pv-h-card header button {
+  border: 0;
+  background: transparent;
+  color: var(--pv-fg-3);
+  cursor: pointer;
+  display: grid;
+  place-items: center;
+}
+
+.pv-h-card header button:hover { color: var(--pv-fg); }
+
+.pv-h-card dl {
+  margin: 0;
+  padding: 10px 14px 14px;
+  display: grid;
+  grid-template-columns: 82px 1fr;
+  gap: 0;
+}
+
+.pv-h-card dt {
+  font: 600 11px var(--font);
+  color: var(--pv-fg);
+  background: var(--pv-raise);
+  border: 1px solid var(--pv-line-soft);
+  border-radius: 2px;
+  padding: 2px 5px;
+  margin: 3px 0;
+  justify-self: start;
+  white-space: nowrap;
+}
+
+.pv-h-card dd {
+  margin: 0;
+  padding: 3px 0 3px 10px;
+  font-size: 12px;
+  color: var(--pv-fg-2);
+}
+
+/* ==================== narrow ==================== */
+
+@media (max-width: 900px) {
+  #pv-bar { align-items: center; }
+  .pv-row-main { justify-content: center; }
+}
+
+/* Below this the labels cost more width than they earn. The icons still carry
+   the meaning, and every control has a title, so nothing becomes unreachable. */
+@media (max-width: 560px) {
+  .pv-row { justify-content: center; }
+  .pv-i { padding: 0 6px; }
+  .pv-i span, .pv-m-f span { display: none; }
+  .pv-sep { display: none; }
+  .pv-counts i { display: none; }
+}
+
+@media (max-width: 640px) {
+  #pv-panel { width: 100%; }
+  .pv-h-card dl { grid-template-columns: 70px 1fr; }
+}
+
+/* ==================== reduced motion ==================== */
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+  .pv-cta.is-busy { opacity: 0.6; }
+}
+
+/* ==================== full-size preview ==================== */
+
+#pv-lightbox {
+  position: fixed;
+  inset: 0;
+  z-index: 10007;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  background: rgba(0, 0, 0, 0.82);
+  animation: pv-fade 140ms ease;
+  cursor: zoom-out;
+}
+
+#pv-lightbox figure {
+  margin: 0;
+  display: flex;
+  gap: 20px;
+  align-items: flex-start;
+  max-width: min(1100px, 96vw);
+  max-height: 92vh;
+  background: var(--pv-surface);
+  border: 1px solid var(--pv-line);
+  border-radius: var(--r-float);
+  overflow: hidden;
+  cursor: default;
+  box-shadow: 0 24px 70px rgba(0, 0, 0, 0.4);
+}
+
+#pv-lightbox figure > img {
+  max-width: 62vw;
+  max-height: 92vh;
+  object-fit: contain;
+  background: var(--pv-050);
+  display: block;
+}
+
+#pv-lightbox figcaption {
+  width: 290px;
+  flex: 0 0 290px;
+  padding: 18px;
+  overflow-y: auto;
+  max-height: 92vh;
+}
+
+.pv-l-title {
+  margin: 0 0 14px;
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+#pv-lightbox dl {
+  margin: 0 0 16px;
+  display: grid;
+  grid-template-columns: 68px 1fr;
+  gap: 0;
+}
+
+#pv-lightbox dt {
+  font-size: 11px;
+  color: var(--pv-fg-3);
+  padding: 4px 0;
+  border-top: 1px solid var(--pv-line-soft);
+}
+
+#pv-lightbox dd {
+  margin: 0;
+  font-size: 11.5px;
+  color: var(--pv-fg);
+  padding: 4px 0;
+  border-top: 1px solid var(--pv-line-soft);
+  word-break: break-word;
+  font-variant-numeric: tabular-nums;
+}
+
+#pv-lightbox dd a { color: var(--pv-accent); text-decoration: none; }
+#pv-lightbox dd a:hover { text-decoration: underline; }
+
+#pv-lightbox button {
+  width: 100%;
+  border: 1px solid var(--pv-line);
+  border-radius: var(--r-ctl);
+  background: transparent;
+  color: var(--pv-fg);
+  font: 600 12.5px var(--font);
+  padding: 9px;
+  cursor: pointer;
+}
+
+#pv-lightbox button:hover { background: var(--pv-raise); }
+
+@media (max-width: 860px) {
+  #pv-lightbox figure { flex-direction: column; }
+  #pv-lightbox figure > img { max-width: 100%; }
+  #pv-lightbox figcaption { width: auto; flex: 1 1 auto; }
+}
+
+/* Retry styling lives with the rest of the .pv-i rules near the top of this
+   file. This trailing copy referenced a border the button no longer has. */
+.pv-i-retry[hidden] { display: none; }
+
+/* Kept alongside the aria-pressed rule: an older stored class must not leave
+   the toggle looking off when the attribute says on. */
+.pv-m-toggle.is-on { color: var(--pv-accent); }
+.pv-m-toggle.is-on svg { color: var(--pv-accent); }
+.pv-m-toggle[aria-pressed="true"].is-on { background: var(--pv-600); color: var(--pv-000); }
+.pv-m-toggle kbd { opacity: 0.5; }

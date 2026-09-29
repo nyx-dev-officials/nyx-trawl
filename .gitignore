@@ -1,0 +1,11 @@
+node_modules/
+.DS_Store
+Thumbs.db
+
+# Scratch output from the timing harnesses
+tests/_*.png
+tests/_*.js
+*.log
+
+# Preserved git history from the PinGrabber fork. Not a repository, kept for reference.
+.git-upstream-PinGrabber/

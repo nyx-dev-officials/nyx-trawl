@@ -1,0 +1,193 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Nyx Trawl — UI review</title>
+<link rel="stylesheet" href="../content/content.css">
+<style>
+  body { margin: 0; background: #f1f1ef; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+  .grid { display: grid; grid-template-columns: repeat(5, 1fr); gap: 16px; padding: 16px; }
+  .card { aspect-ratio: 3/4; background: #d9d9d5; border-radius: 8px; }
+  .card:nth-child(3n) { background: #c9c9c3; }
+  .card:nth-child(4n) { aspect-ratio: 2/3; }
+  .pin { position: relative; }
+  .pin .pv-check { opacity: 1; pointer-events: auto; transform: scale(1); }
+  .pin.sel .pv-check { background: #e60023; border-color: #e60023; }
+  .pin.sel .pv-check::after {
+    content: ''; width: 10px; height: 5px;
+    border-left: 2px solid #fff; border-bottom: 2px solid #fff;
+    transform: rotate(-45deg) scale(1); margin-top: -2px;
+  }
+  .pv-badge {
+    position: absolute; top: 12px; right: 10px; min-width: 20px; height: 20px;
+    padding: 0 6px; border-radius: 10px; background: #e60023; color: #fff;
+    font: 700 11px/20px -apple-system, sans-serif; text-align: center;
+  }
+  .notes { position: fixed; inset: 0; background: rgba(255,255,255,.97); padding: 28px; overflow: auto; z-index: 99999; }
+  h1 { font-size: 20px; }
+  .row-btns { display: flex; gap: 8px; flex-wrap: wrap; margin: 14px 0; }
+  .row-btns button { font: 600 12px -apple-system, sans-serif; padding: 7px 12px; border: 1px solid #ccc; background: #fff; border-radius: 6px; cursor: pointer; }
+</style>
+</head>
+<body>
+<div class="grid" id="grid">
+  <div class="card pin"><span class="pv-check"></span><span class="pv-badge">1</span></div>
+  <div class="card pin sel"><span class="pv-check"></span><span class="pv-badge">2</span></div>
+  <div class="card pin"><span class="pv-check"></span></div>
+  <div class="card pin sel"><span class="pv-check"></span><span class="pv-badge">3</span></div>
+  <div class="card pin"></div>
+  <div class="card pin sel"><span class="pv-check"></span><span class="pv-badge">4</span></div>
+  <div class="card pin"></div>
+  <div class="card pin"></div>
+  <div class="card pin sel"><span class="pv-check"></span><span class="pv-badge">5</span></div>
+  <div class="card pin"></div>
+  <div class="card pin"></div>
+  <div class="card pin"></div>
+  <div class="card pin sel"><span class="pv-check"></span><span class="pv-badge">6</span></div>
+  <div class="card pin"></div>
+  <div class="card pin"></div>
+</div>
+
+<div class="notes" id="notes">
+  <h1>Nyx Trawl UI review</h1>
+  <p>Real bar markup, real stylesheet. Drive the states below.</p>
+  <div class="row-btns">
+    <button onclick="demo.set(0,0)">empty</button>
+    <button onclick="demo.set(1,1)">1 selected</button>
+    <button onclick="demo.set(47,312)">47 selected</button>
+    <button onclick="demo.set(500,1200)">500 selected</button>
+    <button onclick="demo.set(2,312)">2 selected (single file)</button>
+    <button onclick="demo.panel()">panel</button>
+    <button onclick="demo.theme()">dark</button>
+    <button onclick="demo.enhance()">enhance on</button>
+    <button onclick="demo.retry()">retry</button>
+    <button onclick="demo.progress()">progress</button>
+    <button onclick="demo.ask()">ask</button>
+  </div>
+  <p>Bar height and row count are reported in the console.</p>
+</div>
+
+<div id="pv-bar">
+
+      <div class="pv-row pv-row-main">
+        <button class="pv-mode" data-pv-mode aria-pressed="true" title="Selection mode (S)"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="3"/><path d="M8 12l3 3 5-6"/></svg></button>
+
+        <div class="pv-counts">
+          <b data-pv-sel>0</b><span>selected</span>
+          <i></i>
+          <b data-pv-cap>0</b><span>found</span>
+        </div>
+
+        <button class="pv-cta" data-pv-collect>
+          <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14"/></svg><span data-pv-collect-label>Collect 100</span>
+        </button>
+
+        <button class="pv-primary" data-pv-dl disabled>Download</button>
+      </div>
+
+      <div class="pv-row pv-row-alt">
+        <button class="pv-i" data-pv-all title="Select everything found"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="3"/><path d="M8 12l3 3 5-6"/></svg><span>All</span></button>
+        <button class="pv-i" data-pv-visible title="Select only what is on screen"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7-10-7-10-7z"/><circle cx="12" cy="12" r="2.5"/></svg><span>Visible</span></button>
+        <button class="pv-i" data-pv-new title="Select pins found since the last scan"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14"/><circle cx="12" cy="12" r="9"/></svg><span>New</span></button>
+        <button class="pv-i" data-pv-invert title="Invert the selection"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 8h13l-3-3M20 16H7l3 3"/></svg><span>Invert</span></button>
+        <button class="pv-i" data-pv-undo title="Undo the last selection change"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 10h10a5 5 0 010 10h-3"/><path d="M8 6l-4 4 4 4"/></svg><span>Undo</span></button>
+
+        <span class="pv-sep" aria-hidden="true"></span>
+
+        <button class="pv-i" data-pv-panel title="Preview the selected pins"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16"/></svg><span>Preview</span></button>
+        <button class="pv-i" data-pv-scan title="Scan the page again for pins that have loaded"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M20 12a8 8 0 10-3 6.2M20 8v4h-4"/></svg><span>Rescan</span></button>
+        <button class="pv-i pv-m-toggle" data-pv-enh aria-pressed="false" title="Sharpen, denoise and upscale on save">
+          <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.9 4.6L18.5 9.5 13.9 11.4 12 16l-1.9-4.6L5.5 9.5l4.6-1.9z"/></svg><span>Enhance</span>
+        </button>
+        <button class="pv-i pv-i-retry" data-pv-retry hidden title="Download the pins that failed">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M20 12a8 8 0 10-3 6.2M20 8v4h-4"/></svg><span data-pv-retry-n></span>
+        </button>
+
+        <span class="pv-sep" aria-hidden="true"></span>
+
+        <label class="pv-m-f"><input type="checkbox" data-pv-f="image"><span>Images</span></label>
+        <label class="pv-m-f"><input type="checkbox" data-pv-f="video"><span>Video</span></label>
+        <label class="pv-m-f"><input type="checkbox" data-pv-f="gif"><span>GIF</span></label>
+
+        <span class="pv-sep" aria-hidden="true"></span>
+
+        <!-- Rarely used, so icon-only to keep the row on one line. Every icon
+             here is distinct at 15px, and each has a title. -->
+        <button class="pv-i" data-pv-selftest title="Check that saving into a folder works"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M8 12.5l2.6 2.6L16 9.5"/></svg></button>
+        <button class="pv-i" data-pv-theme title="Switch between light and dark"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M2 12h2M20 12h2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M19.1 4.9l-1.4 1.4M6.3 17.7l-1.4 1.4"/></svg></button>
+        <button class="pv-i" data-pv-options title="Open options"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h10M18 7h2M4 17h2M10 17h10"/><circle cx="16" cy="7" r="2.2"/><circle cx="8" cy="17" r="2.2"/></svg></button>
+        <button class="pv-i" data-pv-help title="Keyboard shortcuts"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M9.5 9.5a2.5 2.5 0 113.5 2.3c-.7.4-1 .9-1 1.7"/><circle cx="12" cy="17" r=".6" fill="currentColor"/></svg></button>
+        <button class="pv-i pv-m-danger" data-pv-none title="Clear every pin found on this page"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+      </div>
+    
+</div>
+<aside id="pv-panel">
+  <header>
+    <div class="pv-p-search"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="11" cy="11" r="6"/><path d="M20 20l-4.5-4.5"/></svg><input type="search" placeholder="Filter by title"></div>
+    <button><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+  </header>
+  <div class="pv-p-tools"><select><option>In order</option></select><button>Range…</button><button>Duplicates</button></div>
+  <div class="pv-p-sum">6 shown</div>
+  <div class="pv-p-list" id="plist"></div>
+  <footer><button>Links</button><button>Names</button><button>JSON</button><button>CSV</button></footer>
+</aside>
+
+<div id="pv-progress">
+  <div class="pv-c-head"><span>Downloading <b>312</b></span><button class="pv-c-stop">Cancel</button></div>
+  <div class="pv-meter"><i style="transform:scaleX(.62)"></i></div>
+  <p class="pv-c-text">193 of 312 · 191 saved · 2 failed · 1:12 left · 2.4 MB/s</p>
+</div>
+
+<div id="pv-continue">
+  <p class="pv-k-count"><b>100</b> pins found</p>
+  <p class="pv-k-q">Scan for 100 more?</p>
+  <div class="pv-k-acts"><button class="pv-k-yes">Keep going</button><button class="pv-k-no">Stop here</button></div>
+  <button class="pv-k-abort">End scan</button>
+</div>
+
+<script>
+const TITLES = [
+  'NOCTRA Observatory Website Design Editorial Dark UI',
+  'Clean and Modern Tech Website Design Minimal Concept',
+  'History Mobile App Kit Free PSD on Behance',
+  'Luxury still life culinary product landing page',
+  'Cyber Brutalism Web Design Futuristic UI Trend',
+  'Modern E-Commerce Product Page UI Fashion Landing'
+];
+const SIZES = [['736x1308',200],['1648x2944',471],['1400x2400',352],['736x981',225],['2880x3840',3424],['736x1041',114]];
+document.getElementById('plist').innerHTML = TITLES.map((t,i)=>`
+  <div class="pv-p-item"><div style="width:72px;height:72px;border-radius:2px;background:#c9c9c3;flex:0 0 auto"></div>
+  <div class="pv-p-meta"><p class="pv-p-title">${t}</p>
+  <p class="pv-p-line"><span class="pv-t-image">image</span><span>${SIZES[i][0]}</span><span>${SIZES[i][1]} KB</span><span class="pv-p-n">#${i+1}</span></p></div></div>`).join('');
+
+const bar = document.getElementById('pv-bar');
+const demo = {
+  set(sel, cap) {
+    bar.querySelector('[data-pv-sel]').textContent = sel;
+    bar.querySelector('[data-pv-cap]').textContent = cap;
+    const d = bar.querySelector('[data-pv-dl]');
+    d.disabled = sel === 0;
+    const what = sel > 1 ? ' ZIP' : '';
+    d.textContent = sel === 0 ? 'Download' : `Download ${sel}${what} · ~${Math.round(sel*2.7)} MB`;
+    this.report();
+  },
+  menu() { console.log('no menu: every action is already visible'); },
+  panel() { document.getElementById('pv-panel').style.display = document.getElementById('pv-panel').style.display === 'none' ? 'flex' : 'none'; },
+  theme() { const d = document.documentElement.getAttribute('data-pv-theme') === 'dark'; document.documentElement.setAttribute('data-pv-theme', d ? 'light' : 'dark'); },
+  enhance() { const b=bar.querySelector('[data-pv-enh]'); const on = b.getAttribute('aria-pressed') !== 'true'; b.classList.toggle('is-on', on); b.setAttribute('aria-pressed', String(on)); },
+  retry() { const b = bar.querySelector('[data-pv-retry]'); b.hidden = !b.hidden; const n = b.querySelector('[data-pv-retry-n]'); if (n) n.textContent = b.hidden ? '' : '2'; },
+  progress() { const p = document.getElementById('pv-progress'); p.style.display = p.style.display === 'none' ? 'block' : 'none'; },
+  ask() { const c = document.getElementById('pv-continue'); c.style.display = c.style.display === 'none' ? 'block' : 'none'; },
+  hide() { document.getElementById('notes').style.display = 'none'; },
+  report() {
+    const r = bar.getBoundingClientRect();
+    const rows = bar.querySelectorAll('.pv-row').length;
+    const hidden = [...bar.querySelectorAll('button')].filter(b => b.hidden).map(b => b.dataset.pvRetry ? 'retry' : '?');
+    console.log(`bar ${Math.round(r.width)}x${Math.round(r.height)} | ${rows} rows | ${bar.querySelectorAll('button').length} buttons | hidden: ${hidden.join(',') || 'none'} | viewport ${innerWidth}`);
+  }
+};
+window.demo = demo;
+demo.report();
+</script>
+</body>
+</html>

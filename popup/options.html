@@ -1,0 +1,173 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <link rel="stylesheet" href="options.css">
+  <title>Nyx Trawl — Options</title>
+</head>
+<body>
+  <main>
+    <h1>Nyx Trawl</h1>
+    <p class="sub">Everything runs in your browser. Nothing is uploaded, no account, no daily cap.</p>
+
+    <section>
+      <h2>Export</h2>
+
+      <label class="row">
+        <span>Filename style</span>
+        <select id="fileNaming">
+          <option value="title">Pin title (001 My Pin a1b2c3d4.jpg)</option>
+          <option value="id">Short ID (a1b2c3d4e5f60718.jpg)</option>
+        </select>
+      </label>
+
+      <label class="row">
+        <span>Output</span>
+        <em>folder of loose files in Downloads/NyxTrawl</em>
+      </label>
+
+      <label class="row">
+        <span>Restore selection after reload</span>
+        <input type="checkbox" id="autoResume">
+      </label>
+
+      <label class="row">
+        <span>Desktop notification when done</span>
+        <input type="checkbox" id="notifyOnDone">
+      </label>
+
+      <label class="row">
+        <span>Include pins.csv</span>
+        <input type="checkbox" id="includeCsv">
+      </label>
+
+      <label class="row">
+        <span>Confirm before big downloads</span>
+        <input type="checkbox" id="confirmOnDownload">
+      </label>
+    </section>
+
+    <section>
+      <h2>Selection</h2>
+
+      <label class="row">
+        <span>Max pins per export</span>
+        <input type="number" id="maxSelection" min="1" max="5000" step="10" value="500">
+        <em>your safety cap, not a quota</em>
+      </label>
+
+      <label class="row">
+        <span>Parallel downloads</span>
+        <input type="number" id="concurrency" min="1" max="12" step="1" value="12">
+      </label>
+
+      <label class="row">
+        <span>Include images</span>
+        <input type="checkbox" id="includeImages">
+      </label>
+
+      <label class="row">
+        <span>Include videos</span>
+        <input type="checkbox" id="includeVideos">
+      </label>
+
+      <label class="row">
+        <span>Include GIFs</span>
+        <input type="checkbox" id="includeGifs">
+      </label>
+
+      <label class="row">
+        <span>Show order badges</span>
+        <input type="checkbox" id="showBadges">
+      </label>
+    </section>
+
+    <section>
+      <h2>Enhancement</h2>
+      <p class="note">Runs locally in the tab. Recovers detail already in the file — it cannot invent detail that was never captured, so a 236px thumbnail stays a thumbnail.</p>
+
+      <label class="row">
+        <span>Enable on save</span>
+        <input type="checkbox" id="enhanceOn">
+      </label>
+
+      <label class="row">
+        <span>Save as</span>
+        <select id="outputFormat">
+          <option value="image/webp">WebP — default, smallest at matched quality, keeps transparency</option>
+          <option value="image/jpeg">JPEG — universally compatible, flattens transparency</option>
+          <option value="image/png">PNG — lossless, keeps transparency, 7-12x larger</option>
+          <option value="keep">Keep whatever Pinterest sent</option>
+          <option value="image/avif">AVIF — only if this browser can encode it</option>
+        </select>
+      </label>
+
+      <label class="row">
+        <span>Resize to at least</span>
+        <input type="number" id="upscaleTo" min="0" max="8000" step="100" value="800">
+        <em>px wide, never shrinks</em>
+      </label>
+
+      <label class="row">
+        <span>Sharpen</span>
+        <input type="number" id="sharpen" min="0" max="2" step="0.1" value="0.6">
+      </label>
+
+      <label class="row">
+        <span>Sharpen radius</span>
+        <input type="number" id="radius" min="1" max="6" step="1" value="1">
+      </label>
+
+      <label class="row">
+        <span>Denoise</span>
+        <input type="number" id="denoise" min="0" max="1" step="0.1" value="0.3">
+      </label>
+
+      <label class="row">
+        <span>Contrast</span>
+        <input type="number" id="contrast" min="0.5" max="2" step="0.02" value="1.06">
+      </label>
+
+      <label class="row">
+        <span>Saturation</span>
+        <input type="number" id="saturation" min="0" max="2" step="0.02" value="1.08">
+      </label>
+
+      <label class="row">
+        <span>JPEG quality</span>
+        <input type="number" id="quality" min="60" max="100" step="1" value="90">
+        <em>ignored for PNG</em>
+      </label>
+
+      <label class="row">
+        <span>Retries per pin</span>
+        <input type="number" id="maxRetries" min="1" max="6" step="1" value="3">
+      </label>
+
+      <label class="row">
+        <span>Target size per file</span>
+        <input type="number" id="sizeTarget" min="0" max="100000" step="100" value="2000">
+        <em>KB, 0 = no limit</em>
+      </label>
+    </section>
+
+    <section>
+      <h2>Appearance</h2>
+      <label class="row">
+        <span>Theme</span>
+        <select id="theme">
+          <option value="auto">Match system</option>
+          <option value="light">Light</option>
+          <option value="dark">Dark</option>
+        </select>
+      </label>
+    </section>
+
+    <div class="foot">
+      <button id="reset" class="ghost">Reset to defaults</button>
+      <span id="saved">Saved automatically</span>
+    </div>
+  </main>
+  <script src="options.js"></script>
+</body>
+</html>
