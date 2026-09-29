@@ -26,7 +26,7 @@ function method(name) {
 }
 
 const body = [
-  'fetchWithRetry', 'wait', 'measure', 'safeName', 'sniffBlob', 'candidatesFor', 'fallbackSizes', 'assembleFromPlaylist', 'fetchText',
+  'fetchWithRetry', 'wait', 'measure', 'safeName', 'sniffBlob', 'candidatesFor', 'fallbackSizes', 'laneCount', 'assembleFromPlaylist', 'fetchText',
   'estimateSize', 'folderFor', 'folderName', 'runPipeline', 'buildCsv', 'saveViaAnchor',
   'saveBlob', 'fetchDirect', 'describe', 'toDataUrl', 'sendToWorker', 'noteLanding'
 ].map(method).join('\n');

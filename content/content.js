@@ -1548,6 +1548,23 @@ class NyxTrawl {
   /* ============================ EXPORT ============================ */
 
   /**
+   * How many files to work on at once.
+   *
+   * Each lane holds one decoded bitmap, so this is also the memory ceiling: a
+   * 12 megapixel WebP decodes to roughly 48 MB, and 24 of those at once will make
+   * Chrome kill the tab. The setting is the user's floor, not a fixed number, so
+   * a capable machine gets more and a phone does not drown.
+   */
+  laneCount() {
+    const want = Math.max(1, this.settings.concurrency | 0);
+    const cores = navigator.hardwareConcurrency || 4;
+    // Encodes are handed to Chrome's own worker pool, so more lanes really do
+    // mean more overlap, but only up to the cores feeding that pool.
+    const cap = Math.max(2, Math.min(24, cores));
+    return Math.max(1, Math.min(want, cap));
+  }
+
+  /**
    * Downloads and saves one at a time. The old path held every blob in memory
    * before writing anything — 500 pins at 3.4MB is 1.7GB and the tab dies.
    * Now each blob is released as soon as it is on disk.
@@ -1708,7 +1725,7 @@ class NyxTrawl {
     };
     this._cursor = 0;
 
-    const lanes = Math.max(1, Math.min(12, this.settings.concurrency));
+    const lanes = this.laneCount();
     await Promise.all(Array.from({ length: lanes }, worker));
 
     if (zip) {
@@ -2263,6 +2280,31 @@ class NyxTrawl {
    * way the result is reported rather than assumed.
    */
   /**
+   * True when the source can be written exactly as it is.
+   *
+   * Requires all of: the format already matches what was asked for, the file is
+   * already inside the byte budget, no filter is switched on, and the requested
+   * floor is not larger than the image — otherwise an upscale is a real change.
+   */
+  async canPassThrough(blob, targetMime, maxBytes) {
+    if (!blob || !blob.size) return false;
+    if (this.enhanceOn && (this.settings.denoise > 0 || this.settings.contrast !== 1 ||
+      this.settings.saturation !== 1 || this.settings.sharpen > 0)) return false;
+    if (maxBytes && blob.size > maxBytes) return false;
+
+    const sniffed = await this.sniffBlob(blob);
+    if (sniffed.mime !== targetMime) return false;
+    if (sniffed.playlist || sniffed.ext === 'gif') return false;
+
+    // An upscale still has to happen, so the file is not already the answer.
+    if (this.enhanceOn && this.settings.upscaleTo) {
+      const { width } = await this.measure(blob);
+      if (width && width < this.settings.upscaleTo) return false;
+    }
+    return true;
+  }
+
+  /**
    * Decodes once, filters once, then encodes until the file fits the budget.
    *
    * This replaces a chain of enhance() followed by fitToBudget(), which was the
@@ -2287,6 +2329,24 @@ class NyxTrawl {
     const e = this.settings;
     const maxBytes = (e.sizeTarget || 0) * 1024;
     const lossy = targetMime !== 'image/png';
+
+    // Nothing to do: the file is already the requested format, already inside the
+    // budget, and nothing asks for it to be changed.
+    //
+    // This is not an edge case, it is the common one. A pin saved once and
+    // re-saved is already WebP, and a WebP under the budget does not need
+    // re-encoding to still be a WebP under the budget. Skipping the work also
+    // means the output is not degraded by a needless generation loss, which is
+    // what the encoder would have done.
+    //
+    // It has to be decided before the decode, because the decode is a large part
+    // of what is being avoided.
+    // Awaited. canPassThrough is async, so calling it without await yields a
+    // Promise — which is always truthy — and every file would take the
+    // short-circuit regardless of its format.
+    if (await this.canPassThrough(blob, targetMime, maxBytes)) {
+      return { blob, quality: null, passes: 0, scaled: false, untouched: true };
+    }
 
     const bmp = await createImageBitmap(blob);
     const w = bmp.width;

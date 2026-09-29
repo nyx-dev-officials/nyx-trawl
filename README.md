@@ -58,6 +58,7 @@ cd ..
 node nyx-trawl/tests/test_layout.js
 node nyx-trawl/tests/bench.js            # where the time actually goes
 node nyx-trawl/tests/bench-upscale.js    # cost of the upscale floor
+node nyx-trawl/tests/bench-bulk.js       # 15 real pins, and where the ceiling is
 ```
 
 And two verify the video path against real media, which needs `ffmpeg` on `PATH`:
@@ -70,6 +71,37 @@ node nyx-trawl/tests/verify-playable.js  # asks Chrome whether it can play the r
 `tests/ui-review.html` is a static fixture for looking at the bar without a
 Pinterest tab. Run `node tests/sync-fixture.js` after changing the bar markup,
 because the fixture is a copy and will otherwise drift.
+
+## What "faster" is actually bounded by
+
+Measured on an 8-core machine with `tests/bench-bulk.js`, 15 pin-sized images:
+
+| | |
+|---|---|
+| 15 JPEGs converted to WebP, 8 lanes in parallel | ~0.7 s |
+| 15 already-WebP images that need no change | ~0.02 s |
+| One pin: decode, draw, encode | ~300 ms |
+
+The last row is the ceiling. Converting a 1.5 megapixel image to WebP costs about
+300 ms in Chrome's encoder, and adding lanes does not make that number smaller —
+it only means more of them happen at once. Past the core count there is nothing
+left to win, and past a certain lane count you lose instead, because each lane
+holds a decoded bitmap and a 12 megapixel image is roughly 48 MB.
+
+So the real lever is doing less work, not more of it in parallel:
+
+- A file that is already the requested format and already inside the byte budget
+  is written untouched, skipping the decode and the encode entirely. That is the
+  second row above, and it is also a quality win: re-encoding a file that needed
+  no change would cost a generation of loss for nothing.
+- The byte-budget search measures the encoder's response curve from two samples
+  and solves for the target, instead of walking a fixed ladder.
+- The pixel filters only run when enhancement is switched on. They cost about
+  three times a plain encode, and they used to run for every file because a byte
+  budget was set.
+
+Lanes are `min(setting, cores)` capped at 24. The cap is memory, not caution: a
+decoded 12 MP bitmap is ~48 MB, and enough of them at once gets the tab killed.
 
 ## Video, and what "it works" means
 

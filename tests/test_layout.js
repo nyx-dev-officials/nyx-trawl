@@ -185,6 +185,32 @@ const fixture = path.join(__dirname, 'ui-review.html');
   console.log('\n[5] no script errors');
   ok('page threw nothing', errors.length === 0, errors.join(' | '));
 
+  console.log('\n[6] lane count respects the real machine');
+  {
+    // Checked here rather than in Node because this is the one suite that runs
+    // in a browser, so navigator.hardwareConcurrency is the real value and not a
+    // read-only stub.
+    const cores = await page.evaluate(() => navigator.hardwareConcurrency || 0);
+    ok('hardwareConcurrency is visible', cores > 0, String(cores));
+
+    // The cap arithmetic, taken from the real source rather than restated.
+    const src = fs.readFileSync(path.join(__dirname, '..', 'content', 'content.js'), 'utf8');
+    const body = /\n  laneCount\(\) \{([\s\S]*?)\n  \}/.exec(src)[1];
+    const at = (cores, want) => page.evaluate((b, cores, want) => {
+      // Return the function, then invoke it against an instance that has
+      // settings. Calling it immediately would bind `this` to the global object.
+      const fn = new Function('navigator', 'return function() {' + b + '};')(
+        { hardwareConcurrency: cores });
+      return fn.call({ settings: { concurrency: want } });
+    }, body, cores, want);
+
+    ok('a 2-core machine gets 2 lanes', await at(2, 24) === 2, String(await at(2, 24)));
+    ok('an 8-core machine uses the cores', await at(8, 24) === 8, String(await at(8, 24)));
+    ok('a 64-core machine is still capped', await at(64, 500) <= 24, String(await at(64, 500)));
+    ok('a low setting is respected on a big machine', await at(64, 3) === 3, String(await at(64, 3)));
+    ok('the real machine reports a sane core count', cores >= 1 && cores <= 256, String(cores));
+  }
+
   await browser.close();
   console.log(`\n${pass} passed, ${fail} failed`);
   process.exit(fail ? 1 : 0);

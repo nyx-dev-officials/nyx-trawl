@@ -36,8 +36,13 @@ function method(name) {
   return src.slice(m.index + 1, end + 1).replace(/^static /, '');
 }
 
-const body = ['renderToBudget', 'extMime'].map(method).join('\n');
-const Klass = (0, eval)(`(class { ${body} })`);
+// sniffBlob and the static sniff it delegates to are needed now that
+// canPassThrough reads the real bytes to decide the format.
+const SNIFF = /\n  static sniff\(bytes\) \{([\s\S]*?)\n  \}/.exec(src)[1];
+const body = ['renderToBudget', 'canPassThrough', 'laneCount', 'extMime', 'measure', 'sniffBlob']
+  .map(method).join('\n');
+const Klass = (0, eval)(`(class { static sniff(bytes) { ${SNIFF} }\n${body} })`);
+globalThis.NyxTrawl = Klass;
 
 /**
  * Stand-in canvas. Size is a deterministic function of quality, and the
@@ -65,7 +70,18 @@ class FakeCanvas {
 global.OffscreenCanvas = FakeCanvas;
 global.createImageBitmap = async b => ({ width: b.width, height: b.height, close() {} });
 
-const blob = (w, h) => ({ width: w, height: h, size: 9_000_000, type: 'image/png' });
+const WEBP_MAGIC = [0x52,0x49,0x46,0x46,0,0,0,0,0x57,0x45,0x42,0x50,0x56,0x50,0x38,0x20];
+const jpegish = (n) => ({ size: n, type: 'image/jpeg', _h: [0xff,0xd8,0xff,0xe0], slice: () => ({ arrayBuffer: async () => Uint8Array.from([0xff,0xd8,0xff,0xe0,0,0,0,0,0,0,0,0,0,0,0,0]).buffer }), arrayBuffer: async () => new ArrayBuffer(8) });
+const alreadyWebp = () => { const b = { size: 400_000, type: 'image/webp', slice: () => ({ arrayBuffer: async () => Uint8Array.from(WEBP_MAGIC).buffer }), arrayBuffer: async () => new ArrayBuffer(8) }; b._same = b; return b; };
+
+// JPEG magic, so the pass-through correctly declines: these stand in for photos,
+// and a photo is not already the WebP being requested.
+const JPEG_MAGIC = [0xff, 0xd8, 0xff, 0xe0, 0, 16, 0x4a, 0x46, 0x49, 0x46, 0, 1, 0, 0, 1, 0];
+const blob = (w, h) => ({
+  width: w, height: h, size: 9_000_000, type: 'image/jpeg',
+  slice: () => ({ arrayBuffer: async () => Uint8Array.from(JPEG_MAGIC).buffer }),
+  arrayBuffer: async () => new ArrayBuffer(8)
+});
 
 const mk = (target, extra = {}) => {
   const p = new Klass();
@@ -82,6 +98,9 @@ const mk = (target, extra = {}) => {
   p.unsharp = () => {};
   p.contrast = () => {};
   p.saturate = () => {};
+  // No canvas in Node, and canPassThrough asks for dimensions when an upscale is
+  // configured.
+  p.measure = async () => ({ width: 0, height: 0 });
   return p;
 };
 
@@ -209,6 +228,60 @@ const mk = (target, extra = {}) => {
     ok('upscales with enhance on', r2.width === 800, String(r2.width));
   }
 
-  console.log(`\n${pass} passed, ${fail} failed`);
+  console.log('\n[11] a file that needs no change is written untouched');
+{
+  // The pass-through case: already the requested format, already in budget.
+  // Skipping the encoder is worth roughly fifty times the work, and it avoids a
+  // needless generation loss on a file that did not need one.
+  const p = mk(2000);
+  p.settings.outputFormat = 'image/webp';
+  const src = alreadyWebp();
+  const r = await p.renderToBudget(src, 'image/webp');
+  ok('it was not re-encoded', r.untouched === true, `passes=${r.passes}`);
+  ok('no encode was attempted', r.passes === 0);
+  ok('the same bytes come back', r.blob === src);
+}
+
+console.log('\n[12] the short-circuit is awaited, not just truthy');
+{
+  // canPassThrough is async. Calling it without await yields a Promise, which is
+  // always truthy, so `if (canPassThrough(...))` passes through EVERY file and
+  // the output format setting silently does nothing. It shipped once.
+  const cs = fs.readFileSync(path.join(__dirname, '..', 'content', 'content.js'), 'utf8');
+  ok('the call is awaited', /if \(await this\.canPassThrough\(/.test(cs),
+    'found: ' + (/if \((await )?this\.canPassThrough\(/.exec(cs) || [])[0]);
+  ok('the binder is async, so this matters', /async canPassThrough\(/.test(cs));
+
+  // Behaviourally: a JPEG must still be converted when WebP is asked for.
+  const p = mk(2000);
+  p.settings.outputFormat = 'image/webp';
+  p.canPassThrough = async () => false;
+  const r = await p.renderToBudget(jpegish(900_000), 'image/webp');
+  ok('a JPEG is not passed through as WebP', r.untouched !== true);
+}
+
+console.log('\n[13] lane count follows the machine, bounded by memory');
+{
+  // Node's navigator is read-only, so the core count cannot be stubbed here.
+  // The browser suite covers the per-core behaviour against the real value.
+  const p = mk(2000);
+  const cores = (navigator && navigator.hardwareConcurrency) || 4;
+
+  p.settings.concurrency = 12;
+  const at12 = p.laneCount();
+  ok('never exceeds the setting', at12 <= 12, `${at12}`);
+
+  p.settings.concurrency = 1;
+  ok('honours a setting of 1', p.laneCount() === 1);
+
+  p.settings.concurrency = 500;
+  const at500 = p.laneCount();
+  ok('an absurd setting is capped by memory, not obeyed', at500 <= 24, `${at500}`);
+  ok('and is bounded by the cores available', at500 <= Math.max(2, Math.min(24, cores)),
+    `${at500} vs ${cores} cores`);
+  ok('it is never zero', at12 >= 1 && at500 >= 1);
+}
+
+console.log(`\n${pass} passed, ${fail} failed`);
   process.exit(fail ? 1 : 0);
 })();

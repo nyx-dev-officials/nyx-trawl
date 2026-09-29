@@ -336,10 +336,14 @@ console.log('\n[11d] concurrency is high enough to be the speedup it claims');
   // The old default was 6 with lanes capped at 4, so four downloads could be in
   // flight at once no matter what the setting said.
   ok('default concurrency is at least 10', Number(d?.[1]) >= 10, d?.[1]);
-  const cap = /Math\.min\((\d+), this\.settings\.concurrency\)/.exec(cs);
-  ok('the lane cap does not undercut it', Number(cap?.[1]) >= 10, `cap ${cap?.[1]}`);
-  ok('lanes actually follow the setting', /Math\.min\(\d+, this\.settings\.concurrency\)/.test(cs) &&
-    !/concurrency - 2/.test(cs), 'still reserving lanes');
+  // Lanes now come from laneCount(), bounded by the machine's cores and by
+  // memory: a decoded 12 MP bitmap is roughly 48 MB, so an unbounded lane
+  // count kills the tab rather than making it faster.
+  ok('lane count is computed, not hardcoded',
+    /laneCount\(\)/.test(cs) && !/Math\.min\(12, this\.settings\.concurrency\)/.test(cs));
+  ok('lanes are bounded by memory', /Math\.min\(24, cores\)/.test(cs), 'no memory cap');
+  ok('the setting is still the ceiling', /Math\.min\(want, cap\)/.test(cs));
+  ok('no lanes are silently reserved any more', !/concurrency - 2/.test(cs));
 }
 
 console.log('\n[11e] the options page cannot silently write a default of 0');
