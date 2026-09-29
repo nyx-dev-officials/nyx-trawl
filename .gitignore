@@ -9,3 +9,4 @@ tests/_*.js
 
 # Preserved git history from the PinGrabber fork. Not a repository, kept for reference.
 .git-upstream-PinGrabber/
+tests/_body.txt
