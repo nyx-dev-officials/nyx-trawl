@@ -39,8 +39,10 @@ function method(name) {
 // sniffBlob and the static sniff it delegates to are needed now that
 // canPassThrough reads the real bytes to decide the format.
 const SNIFF = /\n  static sniff\(bytes\) \{([\s\S]*?)\n  \}/.exec(src)[1];
-const body = ['renderToBudget', 'canPassThrough', 'laneCount', 'extMime', 'measure', 'sniffBlob']
+const body = ['renderToBudget', 'canPassThrough', 'laneCount', 'noteOnce', 'resetErrorNotes', 'extMime', 'measure', 'sniffBlob']
   .map(method).join('\n');
+const MAX_WORK_PIXELS = 40e6;
+globalThis.MAX_WORK_PIXELS = MAX_WORK_PIXELS;
 const Klass = (0, eval)(`(class { static sniff(bytes) { ${SNIFF} }\n${body} })`);
 globalThis.NyxTrawl = Klass;
 
@@ -280,6 +282,92 @@ console.log('\n[13] lane count follows the machine, bounded by memory');
   ok('and is bounded by the cores available', at500 <= Math.max(2, Math.min(24, cores)),
     `${at500} vs ${cores} cores`);
   ok('it is never zero', at12 >= 1 && at500 >= 1);
+}
+
+console.log('\n[14] a thrown failure reads as a sentence, not [object DOMException]');
+{
+  // This is the message the user actually saw, once per file, and it named
+  // neither the cause nor the file. A DOMException carries a name and a numeric
+  // code, and both of those are the diagnosis.
+  const d = new Function('return ' + /function describeError\(([\s\S]*?)\n\}/.exec(src)[0] + ';')();
+
+  const dom = (name, code, message) => {
+    const e = new Error(message || '');
+    e.name = name;
+    if (code !== undefined) e.code = code;
+    return e;
+  };
+
+  const cases = [
+    ['the browser could not decode this image', dom('InvalidStateError', 11)],
+    ['too large for a canvas', dom('IndexSizeError', 1)],
+    ['cannot encode that format', dom('EncodingError', 15)],
+    ['ran out of memory', dom('QuotaExceededError', 22)]
+  ];
+  for (const [fragment, err] of cases) {
+    ok(`"${fragment}" is recognised`, d(err).includes(fragment), d(err));
+  }
+
+  ok('a DOMException code is included', /\(code \d+\)/.test(d(dom('InvalidStateError', 11))));
+  ok('a plain Error keeps its message', d(new Error('boom')) === 'Error: boom', d(new Error('boom')));
+  ok('a thrown string passes through', d('just a string') === 'just a string');
+  ok('null does not crash', d(null) === 'unknown failure');
+  ok('an object with nothing useful is still a string', typeof d({}) === 'string', d({}));
+  ok('never the literal object string', cases.every(([, e]) => d(e) !== String(e)));
+}
+
+console.log('\n[15] a repeated failure is logged once, with a count');
+{
+  const pv = mk(2000);
+  const warns = [];
+  const real = console.warn;
+  console.warn = m => warns.push(String(m));
+  try {
+    pv.noteOnce('the browser could not decode this image');
+    pv.noteOnce('the browser could not decode this image');
+    pv.noteOnce('the browser could not decode this image');
+    pv.noteOnce('a different reason entirely');
+  } finally {
+    console.warn = real;
+  }
+  ok('one line per distinct reason, not per call', warns.length === 2, warns.length + ' lines');
+  ok('the first line names the cause',
+    /could not decode/.test(warns[0]), warns[0]);
+  ok('the distinct reason is its own line', /different reason/.test(warns[1]), warns[1]);
+  ok('repeats are counted, not reprinted', !/3 so far/.test(warns.join('|')), warns.join(' | '));
+
+  pv.resetErrorNotes();
+  const after = [];
+  console.warn = m => after.push(String(m));
+  try { pv.noteOnce('x'); pv.noteOnce('x'); } finally { console.warn = real; }
+  ok('a new run reports the reason again', after.length === 1, after.join(' | '));
+}
+
+console.log('\n[16] an oversized source is reduced deliberately, not by crashing');
+{
+  // Chrome refuses very large canvases and the failure arrives as a DOMException
+  // with no useful detail. Capping the working frame turns an unexplained
+  // crash into a reported resize.
+  const p = mk(2000);
+  let requested = null;
+  global.OffscreenCanvas = class {
+    constructor(w, h) { requested = { w, h }; this.w = w; this.h = h; }
+    getContext() {
+      return {
+        imageSmoothingEnabled: true, imageSmoothingQuality: 'high', fillStyle: '',
+        drawImage() {}, getImageData: () => ({ data: new Uint8ClampedArray(4) }), putImageData() {}
+      };
+    }
+    async convertToBlob(o) { return { size: 900_000, type: o.type }; }
+  };
+  global.createImageBitmap = async () => ({ width: 20000, height: 20000, close() {} });
+
+  const r = await p.renderToBudget(jpegish(9_000_000), 'image/webp');
+  ok('it produced a file anyway', !!r.blob, String(r.error || ''));
+  ok('the frame was capped', r.capped === true, JSON.stringify({ capped: r.capped, scaled: r.scaled }));
+  ok('and the cap is reported as a scale', r.scale < 1, String(r.scale));
+  ok('the canvas stayed inside the limit',
+    requested.w * requested.h <= 40e6, `${requested.w}x${requested.h}`);
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);

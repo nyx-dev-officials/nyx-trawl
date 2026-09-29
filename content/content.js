@@ -48,9 +48,50 @@ const VIDEO_EXTS = new Set(['mp4', 'm4v', 'mov', 'webm']);
 const ANIMATED_EXTS = new Set(['gif']);
 
 /**
- * Bounds on HLS assembly, so a pathological playlist cannot run away.
- * A pin video is a few MB; anything past this is not what we were asked for.
+ * Turns anything that was thrown into a sentence a human can act on.
+ *
+ * The catch around the image pipeline used to log the caught value directly,
+ * which Chrome rendered as "[object DOMException]" for every single file. That
+ * tells nobody whether the file was undecodable, oversized, or something else
+ * entirely, and it repeated once per pin. A DOMException carries a name and a
+ * numeric code, and both are the diagnosis.
  */
+function describeError(err) {
+  if (err == null) return 'unknown failure';
+  if (typeof err === 'string') return err;
+
+  // DOMException is not an Error subclass in every engine, and its message can
+  // be empty, so the name and code are read explicitly.
+  const name = err.name || (err.constructor && err.constructor.name) || '';
+  const code = typeof err.code === 'number' ? ` (code ${err.code})` : '';
+  const msg = err.message || '';
+
+  if (/^InvalidStateError/.test(name)) {
+    return 'the browser could not decode this image' + code;
+  }
+  if (/^IndexSizeError|^NotSupportedError/.test(name)) {
+    return 'the image is too large for a canvas' + code;
+  }
+  if (/^SecurityError/.test(name)) return 'the canvas is not readable' + code;
+  if (/^EncodingError/.test(name)) {
+    return 'this browser cannot encode that format' + code;
+  }
+  if (/^QuotaExceededError|^OutOfMemoryError/.test(name)) return 'ran out of memory' + code;
+
+  if (name && msg) return `${name}: ${msg}`;
+  if (name) return name + code;
+  return msg || String(err) || 'unknown failure';
+}
+
+/**
+ * Bounds on the working canvas.
+ *
+ * Chrome refuses to allocate a canvas beyond roughly 268 megapixels, and a
+ * decoded bitmap of that size costs about a gigabyte. A search page can hand us
+ * a source large enough to hit that, and the failure arrives as a DOMException
+ * with no useful detail.
+ */
+const MAX_WORK_PIXELS = 40e6;
 const HLS_MAX_SEGMENTS = 2000;
 const HLS_MAX_BYTES = 512 * 1024 * 1024;
 
@@ -1588,6 +1629,7 @@ class NyxTrawl {
   async runPipeline(queue) {
     this.busy = true;
     this.failed = [];
+    this.resetErrorNotes();
     this.abortController = new AbortController();
     this.renderBar();
     this.openProgress(queue.length);
@@ -1676,13 +1718,21 @@ class NyxTrawl {
               if (fit.scaled) {
                 rec.wasScaled = true;
                 rec.scale = fit.scale;
+                // Distinguish "reduced to reach the byte budget" from "reduced
+                // because the source exceeded the canvas limit". They are
+                // different problems and the user needs to know which happened.
+                if (fit.capped) rec.capped = true;
               }
               if (fit.quality) rec.savedQuality = Math.round(fit.quality * 100);
               if (fit.overBudget) rec.overBudget = true;
               rec.enhanced = this.enhanceOn;
             } catch (e) {
-              console.warn('process failed, keeping original', e);
+              // Reported once per distinct reason rather than once per file, and
+              // recorded on the pin so the summary can say how many were
+              // affected and why.
+              rec.processNote = describeError(e);
               rec.enhanced = false;
+              this.noteOnce(rec.processNote, e);
             }
           } else {
             rec.realWidth = rec.width;
@@ -1774,6 +1824,18 @@ class NyxTrawl {
         if (scaled) bits.push(`${scaled} reduced to fit`);
         if (over) bits.push(`${over} still over`);
       }
+      // A file Chrome could not decode, and a source too big to process, are
+      // both "saved as the original" and both invisible unless they are said
+      // out loud. Grouped by reason, so the message stays short.
+      const skipped = new Map();
+      for (const m of manifest) {
+        const why = m.rec?.processNote;
+        if (why) skipped.set(why, (skipped.get(why) || 0) + 1);
+      }
+      for (const [why, n] of skipped) bits.push(`${n} kept original: ${why}`);
+
+      const capped = manifest.filter(m => m.rec?.capped).length;
+      if (capped) bits.push(`${capped} oversized, reduced`);
       if (this.failed.length) bits.push(`${this.failed.length} failed`);
       this.notify(bits.join(' · '));
     }
@@ -2305,6 +2367,28 @@ class NyxTrawl {
   }
 
   /**
+   * One line per distinct failure, however many pins it happens to.
+   *
+   * Repeats are counted rather than reprinted. A 400-pin search page where a
+   * tenth of the results are undecodable produced 40 identical console lines,
+   * which is how the real cause stayed hidden in plain sight.
+   */
+  noteOnce(reason, err) {
+    this._seenErrors = this._seenErrors || new Map();
+    if (this._seenErrors.has(reason)) {
+      this._seenErrors.set(reason, this._seenErrors.get(reason) + 1);
+      return;
+    }
+    this._seenErrors.set(reason, 1);
+    console.warn(`[Nyx Nox] ${reason}`, err || '');
+  }
+
+  /** Resets the per-run failure tally. */
+  resetErrorNotes() {
+    this._seenErrors = new Map();
+  }
+
+  /**
    * Decodes once, filters once, then encodes until the file fits the budget.
    *
    * This replaces a chain of enhance() followed by fitToBudget(), which was the
@@ -2352,6 +2436,14 @@ class NyxTrawl {
     const w = bmp.width;
     const h = bmp.height;
 
+    // A source larger than the canvas limit fails deep inside Chrome with a
+    // DOMException that names neither the size nor the reason. Capping the
+    // working frame here turns an unexplained crash into a reported, deliberate
+    // resize. Such a file cannot be brought under any sane byte budget at full
+    // size anyway, so the reduction is not a loss the budget was protecting.
+    const pixels = w * h;
+    const capScale = pixels > MAX_WORK_PIXELS ? Math.sqrt(MAX_WORK_PIXELS / pixels) : 1;
+
     // JPEG is the only target with no alpha channel, so a transparent PNG saved
     // as JPEG would turn black. The check has to happen here: it needs the
     // decoded bitmap, which is gone by the time the filters run.
@@ -2361,11 +2453,18 @@ class NyxTrawl {
       this.flash('Some pins are transparent — JPEG will flatten them onto white');
     }
 
-    // Only grow, and only when asked.
+    // Only grow, and only when asked. The cap is applied separately: folding it
+    // into the same Math.min would clamp the upscale to 1x, because a cap of 1
+    // means "no cap" and min(2, 1) is 1. That silently disabled upscaling for
+    // every image small enough not to need capping, which is all of them.
     const targetW = this.enhanceOn ? Math.max(w, e.upscaleTo || 0) : w;
-    const scale = targetW / w;
-    const tw = Math.max(1, Math.round(w * scale));
-    const th = Math.max(1, Math.round(h * scale));
+    let scale = targetW / w;
+    if (capScale < 1) scale = Math.min(scale, capScale);
+    // Floored, not rounded. Rounding a capped frame up can put it back over the
+    // limit — 20000px scaled to the cap rounds to 6325, which is 40,005,625
+    // pixels, just outside the 40,000,000 it was meant to be inside.
+    const tw = Math.max(1, Math.floor(w * scale));
+    const th = Math.max(1, Math.floor(h * scale));
 
     const canvas = new OffscreenCanvas(tw, th);
     const ctx = canvas.getContext('2d', { willReadFrequently: true });
@@ -2418,7 +2517,7 @@ class NyxTrawl {
     // Already fine: one encode and done. This is the common case.
     let out = await encode(startQ);
     if (!maxBytes || out.size <= maxBytes) {
-      return { blob: out, quality: startQ, passes: 1, scaled: false, width: tw, height: th };
+      return { blob: out, quality: startQ, passes: 1, scaled: capScale < 1, capped: capScale < 1, scale: capScale < 1 ? capScale : undefined, width: tw, height: th };
     }
 
     // Over budget. Rather than assuming how the encoder responds to quality,
@@ -2428,7 +2527,7 @@ class NyxTrawl {
     // strongly sub-linear for detailed ones.
     let q = startQ;
     let passes = 1;
-    if (out.size <= maxBytes) return { blob: out, quality: q, passes, scaled: false, width: tw, height: th };
+    if (out.size <= maxBytes) return { blob: out, quality: q, passes, scaled: capScale < 1, capped: capScale < 1, scale: capScale < 1 ? capScale : undefined, width: tw, height: th };
 
     // Deliberate bracket: halve, which is a large enough step to get a usable
     // second point whatever the real response turns out to be.
@@ -2436,7 +2535,7 @@ class NyxTrawl {
     const s1 = out.size;
     out = await encode(q2);
     passes++;
-    if (out.size <= maxBytes) return { blob: out, quality: q2, passes, scaled: false, width: tw, height: th };
+    if (out.size <= maxBytes) return { blob: out, quality: q2, passes, scaled: capScale < 1, capped: capScale < 1, scale: capScale < 1 ? capScale : undefined, width: tw, height: th };
 
     // Encoder size is roughly A + B*q^2.4: a floor below which quality cannot
     // push the file, plus a power term. Fitting all three terms needs three
@@ -2453,14 +2552,14 @@ class NyxTrawl {
     const q3 = Math.min(0.95, Math.max(0.1, need > 0 ? Math.pow(need, 1 / EXP) : 0.1));
     out = await encode(q3);
     passes++;
-    if (out.size <= maxBytes) return { blob: out, quality: q3, passes, scaled: false, width: tw, height: th };
+    if (out.size <= maxBytes) return { blob: out, quality: q3, passes, scaled: capScale < 1, capped: capScale < 1, scale: capScale < 1 ? capScale : undefined, width: tw, height: th };
 
     // The model is an approximation of this browser's encoder, not a promise.
     // One correction, taken from the measurement actually just made.
     const q4 = Math.min(0.95, Math.max(0.1, q3 * (maxBytes / out.size)));
     out = await encode(q4);
     passes++;
-    if (out.size <= maxBytes) return { blob: out, quality: q4, passes, scaled: false, width: tw, height: th };
+    if (out.size <= maxBytes) return { blob: out, quality: q4, passes, scaled: capScale < 1, capped: capScale < 1, scale: capScale < 1 ? capScale : undefined, width: tw, height: th };
 
     return { blob: out, quality: q4, passes, scaled: false, overBudget: true, width: tw, height: th };
   }

@@ -26,7 +26,7 @@ function method(name) {
 }
 
 const body = [
-  'fetchWithRetry', 'wait', 'measure', 'safeName', 'sniffBlob', 'candidatesFor', 'fallbackSizes', 'laneCount', 'assembleFromPlaylist', 'fetchText',
+  'fetchWithRetry', 'wait', 'measure', 'safeName', 'sniffBlob', 'candidatesFor', 'fallbackSizes', 'laneCount', 'noteOnce', 'resetErrorNotes', 'assembleFromPlaylist', 'fetchText',
   'estimateSize', 'folderFor', 'folderName', 'runPipeline', 'buildCsv', 'saveViaAnchor',
   'saveBlob', 'fetchDirect', 'describe', 'toDataUrl', 'sendToWorker', 'noteLanding'
 ].map(method).join('\n');
@@ -64,6 +64,8 @@ const kindOf = new Function(
   'return ' + /function kindOf\(([\s\S]*?)\n\}/.exec(src)[0] + ';'
 )(new Set(['mp4', 'm4v', 'mov', 'webm']), new Set(['gif']));
 
+const MAX_WORK_PIXELS = 40e6;
+globalThis.MAX_WORK_PIXELS = MAX_WORK_PIXELS;
 const replaceExt = new Function(
   'return ' + /function replaceExt\(([\s\S]*?)\n\}/.exec(src)[0] + ';'
 )();

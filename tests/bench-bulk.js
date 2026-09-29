@@ -30,7 +30,7 @@ function method(name) {
   return src.slice(m.index + 1, end + 1).replace(/^static /, '');
 }
 const METHODS = ['sniffBlob', 'measure', 'hasTransparency', 'extMime', 'renderToBudget',
-  'canPassThrough', 'laneCount', 'denoise', 'boxBlurLuma', 'unsharp', 'contrast', 'saturate'];
+  'canPassThrough', 'laneCount', 'noteOnce', 'resetErrorNotes', 'denoise', 'boxBlurLuma', 'unsharp', 'contrast', 'saturate'];
 const SNIFF = /\n  static sniff\(bytes\) \{([\s\S]*?)\n  \}/.exec(src);
 const PARSE_HLS = /function parseHlsPlaylist\(([\s\S]*?)\n\}/.exec(src);
 
@@ -42,6 +42,7 @@ const PARSE_HLS = /function parseHlsPlaylist\(([\s\S]*?)\n\}/.exec(src);
   await page.setContent('<!DOCTYPE html><html><body></body></html>');
 
   await page.evaluate((body, sniffBody) => {
+    globalThis.MAX_WORK_PIXELS = 40e6;
     const K = (0, eval)('(class { static sniff(bytes) {' + sniffBody + '}\n' + body + ' })');
     window.NyxTrawl = K;
     const pv = new K();
