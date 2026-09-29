@@ -1626,7 +1626,142 @@ class NyxTrawl {
    * stays at a single blob — the previous version buffered every image before
    * writing, which is 1.7GB for a 500-pin board.
    */
+  /**
+   * Fetches, processes and writes one pin. Split out of the lane loop so the
+   * whole of it can sit inside one try: a throw anywhere here used to reject
+   * every lane and strand the busy flag.
+   *
+   * ctx carries the run-wide values it needs rather than closing over them, so
+   * counters are updated through onSaved and cannot drift out of sync.
+   */
+  async saveOne(rec, i, ctx) {
+    const { zip, archive, folder, wantMime } = ctx;
+    const r = await this.fetchWithRetry(rec);
+    if (r.error) {
+      this.failed.push(rec);
+      return { ok: false, reason: r.error };
+    }
+    let ext = r.sniffed.ext;
+    let out = r.blob;
+    let kind = kindOf(ext, r.sniffed.playlist);
+
+    rec.type = kind;
+    rec.actualKb = Math.round(r.blob.size / 1024);
+
+            // An HLS playlist is a text file listing segments, not a video. Saved
+        // as-is it looks like success and plays as nothing, so it is
+        // assembled into a real file and then falls through the normal write
+        // path below.
+        if (r.sniffed.playlist) {
+          const built = await this.assembleFromPlaylist(await r.blob.text(), rec.url);
+          if (built.error) {
+            rec.reason = built.error;
+            this.failed.push(rec);
+            return { ok: false, reason: built.error };
+          }
+          out = built.bytes;
+          ext = built.ext;
+          kind = 'video';
+          rec.type = 'video';
+          rec.viaHls = true;
+          rec.segments = built.segments;
+          rec.realWidth = rec.width;
+          rec.realHeight = rec.height;
+          rec.actualKb = Math.round(r.blob.size / 1024);
+          if (!built.browserPlayable) {
+            rec.note = 'saved as MPEG-TS — plays in VLC or mpv, not in a browser';
+          }
+        }
+
+        // Only stills go through the canvas. A GIF re-encoded to WebP loses
+        // every frame but one, and an MP4 cannot be decoded as an image at
+        // all — so both bypass the image pipeline entirely and are written
+        // exactly as Pinterest served them.
+        if (kind === 'image' && (wantMime || this.settings.sizeTarget)) {
+          const d = await this.measure(r.blob);
+          rec.realWidth = d.width || rec.width;
+          rec.realHeight = d.height || rec.height;
+          try {
+            // renderToBudget decodes the image itself to get its dimensions,
+            // so measuring it first here was a second full decode of a file
+            // that is often twelve megapixels.
+            const fit = await this.renderToBudget(r.blob, wantMime || this.extMime(ext));
+            out = fit.blob;
+            rec.realWidth = fit.width || rec.realWidth;
+            rec.realHeight = fit.height || rec.realHeight;
+            ext = (await this.sniffBlob(out)).ext;
+            if (fit.scaled) {
+              rec.wasScaled = true;
+              rec.scale = fit.scale;
+              // Distinguish "reduced to reach the byte budget" from "reduced
+              // because the source exceeded the canvas limit". They are
+              // different problems and the user needs to know which happened.
+              if (fit.capped) rec.capped = true;
+            }
+            if (fit.quality) rec.savedQuality = Math.round(fit.quality * 100);
+            if (fit.overBudget) rec.overBudget = true;
+            rec.enhanced = this.enhanceOn;
+          } catch (e) {
+            // Reported once per distinct reason rather than once per file, and
+            // recorded on the pin so the summary can say how many were
+            // affected and why.
+            rec.processNote = describeError(e);
+            rec.enhanced = false;
+            this.noteOnce(rec.processNote, e);
+          }
+        } else {
+          rec.realWidth = rec.width;
+          rec.realHeight = rec.height;
+          // Says why, so the summary can explain itself instead of the user
+          // wondering why Enhance "did nothing" on this pin.
+          rec.passthrough = kind === 'gif' ? 'gif kept as-is to preserve animation'
+            : kind === 'video' ? (rec.viaHls
+              ? `assembled from ${rec.segments} HLS segments`
+              : 'video copied without re-encoding')
+            : 'kept as the original format';
+        }
+        rec.ext = ext;
+        rec.finalKb = Math.round(out.size / 1024);
+
+        const name = this.safeName(rec, i, ext);
+        if (zip) {
+          // Held until finish(). This is the one place where memory is not
+          // bounded by concurrency, and it has to be: a ZIP cannot be written
+          // incrementally to disk by the downloads API. The guard below stops
+          // it before that becomes an out-of-memory crash.
+          if (archive.overflows(out.size)) {
+            this.flash('Archive would exceed 4 GB — stopping at this many files');
+            this.abortController.abort();
+            return { aborted: true };
+          }
+          archive.add(name, new Uint8Array(await out.arrayBuffer()));
+        } else {
+          await this.saveBlob(rec, name, folder, out);
+        }
+
+        ctx.manifest.push({ rec });
+        ctx.onSaved({ count: 1, bytes: out.size });
+        return { ok: true, bytes: out.size };
+  }
+
   async runPipeline(queue) {
+    try {
+      return await this.runPipelineInner(queue);
+    } catch (e) {
+      // A last resort. If anything at all escapes, the run must still release
+      // the busy flag, or the Download button stays disabled and the only
+      // remedy is reloading the page.
+      this.noteOnce(`the run stopped: ${describeError(e)}`, e);
+      return null;
+    } finally {
+      this.busy = false;
+      this.abortController = null;
+      this.closeProgress();
+      this.renderBar();
+    }
+  }
+
+  async runPipelineInner(queue) {
     this.busy = true;
     this.failed = [];
     this.resetErrorNotes();
@@ -1661,112 +1796,21 @@ class NyxTrawl {
         if (i >= n) return;
         if (this.abortController.signal.aborted) return;
         const rec = queue[i];
-        const r = await this.fetchWithRetry(rec);
-        if (r.error) {
+
+        // Everything for one pin, inside a try. Nothing in here is allowed to
+        // escape: an exception from saveBlob, from reading a playlist, or from
+        // writing into the archive used to reject the whole Promise.all, which
+        // killed every other lane, skipped the summary, and left this.busy set
+        // so the Download button stayed disabled until the page reloaded.
+        try {
+          await this.saveOne(rec, i, {
+            queue, n, zip, archive, folder, zipName, wantMime, manifest,
+            onSaved: delta => { saved += delta.count; bytes += delta.bytes; }
+          });
+        } catch (e) {
+          rec.reason = describeError(e);
           this.failed.push(rec);
-        } else {
-          let ext = r.sniffed.ext;
-          let out = r.blob;
-          let kind = kindOf(ext, r.sniffed.playlist);
-
-          rec.type = kind;
-          rec.actualKb = Math.round(r.blob.size / 1024);
-
-          // An HLS playlist is a text file listing segments, not a video. Saved
-          // as-is it looks like success and plays as nothing, so it is
-          // assembled into a real file and then falls through the normal write
-          // path below.
-          if (r.sniffed.playlist) {
-            const built = await this.assembleFromPlaylist(await r.blob.text(), rec.url);
-            if (built.error) {
-              rec.reason = built.error;
-              this.failed.push(rec);
-              this.updateProgress(i + 1, n, saved, performance.now() - t0, bytes);
-              continue;
-            }
-            out = built.bytes;
-            ext = built.ext;
-            kind = 'video';
-            rec.type = 'video';
-            rec.viaHls = true;
-            rec.segments = built.segments;
-            rec.realWidth = rec.width;
-            rec.realHeight = rec.height;
-            rec.actualKb = Math.round(r.blob.size / 1024);
-            if (!built.browserPlayable) {
-              rec.note = 'saved as MPEG-TS — plays in VLC or mpv, not in a browser';
-            }
-          }
-
-          // Only stills go through the canvas. A GIF re-encoded to WebP loses
-          // every frame but one, and an MP4 cannot be decoded as an image at
-          // all — so both bypass the image pipeline entirely and are written
-          // exactly as Pinterest served them.
-          if (kind === 'image' && (wantMime || this.settings.sizeTarget)) {
-            const d = await this.measure(r.blob);
-            rec.realWidth = d.width || rec.width;
-            rec.realHeight = d.height || rec.height;
-            try {
-              // renderToBudget decodes the image itself to get its dimensions,
-              // so measuring it first here was a second full decode of a file
-              // that is often twelve megapixels.
-              const fit = await this.renderToBudget(r.blob, wantMime || this.extMime(ext));
-              out = fit.blob;
-              rec.realWidth = fit.width || rec.realWidth;
-              rec.realHeight = fit.height || rec.realHeight;
-              ext = (await this.sniffBlob(out)).ext;
-              if (fit.scaled) {
-                rec.wasScaled = true;
-                rec.scale = fit.scale;
-                // Distinguish "reduced to reach the byte budget" from "reduced
-                // because the source exceeded the canvas limit". They are
-                // different problems and the user needs to know which happened.
-                if (fit.capped) rec.capped = true;
-              }
-              if (fit.quality) rec.savedQuality = Math.round(fit.quality * 100);
-              if (fit.overBudget) rec.overBudget = true;
-              rec.enhanced = this.enhanceOn;
-            } catch (e) {
-              // Reported once per distinct reason rather than once per file, and
-              // recorded on the pin so the summary can say how many were
-              // affected and why.
-              rec.processNote = describeError(e);
-              rec.enhanced = false;
-              this.noteOnce(rec.processNote, e);
-            }
-          } else {
-            rec.realWidth = rec.width;
-            rec.realHeight = rec.height;
-            // Says why, so the summary can explain itself instead of the user
-            // wondering why Enhance "did nothing" on this pin.
-            rec.passthrough = kind === 'gif' ? 'gif kept as-is to preserve animation'
-              : kind === 'video' ? (rec.viaHls
-                ? `assembled from ${rec.segments} HLS segments`
-                : 'video copied without re-encoding')
-              : 'kept as the original format';
-          }
-          rec.ext = ext;
-          rec.finalKb = Math.round(out.size / 1024);
-
-          const name = this.safeName(rec, i, ext);
-          if (zip) {
-            // Held until finish(). This is the one place where memory is not
-            // bounded by concurrency, and it has to be: a ZIP cannot be written
-            // incrementally to disk by the downloads API. The guard below stops
-            // it before that becomes an out-of-memory crash.
-            if (archive.overflows(out.size)) {
-              this.flash('Archive would exceed 4 GB — stopping at this many files');
-              this.abortController.abort();
-              return;
-            }
-            archive.add(name, new Uint8Array(await out.arrayBuffer()));
-          } else {
-            await this.saveBlob(rec, name, folder, out);
-          }
-
-          manifest.push({ rec });
-          bytes += out.size;
-          saved++;
+          this.noteOnce(`a file could not be saved: ${rec.reason}`, e);
         }
         this.updateProgress(i + 1, n, saved, performance.now() - t0, bytes);
         // Yield so a burst of lanes cannot lock the tab's main thread.
@@ -1776,7 +1820,15 @@ class NyxTrawl {
     this._cursor = 0;
 
     const lanes = this.laneCount();
-    await Promise.all(Array.from({ length: lanes }, worker));
+    // Belt and braces: a lane that dies unexpectedly must not take the run with
+    // it, and must not strand the busy flag.
+    await Promise.all(Array.from({ length: lanes }, async () => {
+      try {
+        await worker();
+      } catch (e) {
+        this.noteOnce(`a download lane stopped: ${describeError(e)}`, e);
+      }
+    }));
 
     if (zip) {
       if (this.settings.includeCsv && manifest.length) {
@@ -1797,11 +1849,12 @@ class NyxTrawl {
       );
     }
 
-    this.closeProgress();
-    this.busy = false;
-    this.abortController = null;
-    this.renderBar();
-    if (this.abortController === null && saved) {
+    // The summary. Teardown now happens in runPipeline's finally block, so it
+    // cannot be skipped by a throw between here and there. The abort check is
+    // read here, while the controller still exists — the old test compared it
+    // against null after teardown had already set it to null, so it was always
+    // true and never meant anything.
+    if (saved && !this.abortController?.signal?.aborted) {
       // manifest holds {rec} only — blobs are released as soon as they land.
       const scaled = manifest.filter(m => m.rec?.wasScaled).length;
       const over = manifest.filter(m => m.rec?.overBudget).length;
@@ -1841,7 +1894,6 @@ class NyxTrawl {
     }
   }
 
-  /** Retry only the pins that failed last time. */
   /** Retry only the pins that failed last run, through the same path. */
   async retryFailed() {
     if (!this.failed.length) return this.flash('No failures to retry');
