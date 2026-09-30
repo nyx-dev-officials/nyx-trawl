@@ -27,7 +27,7 @@ function method(name) {
 
 const body = [
   'fetchWithRetry', 'fetchBlob', 'wait', 'measure', 'safeName', 'sniffBlob', 'candidatesFor', 'fallbackSizes', 'laneCount', 'noteOnce', 'resetErrorNotes', 'assembleFromPlaylist', 'fetchText',
-  'estimateSize', 'folderFor', 'folderName', 'runPipeline', 'runPipelineInner', 'saveOne', 'buildCsv', 'buildMediaMd', 'saveViaAnchor',
+  'estimateSize', 'folderFor', 'folderName', 'runPipeline', 'runPipelineInner', 'saveOne', 'buildCsv', 'buildMediaMd', 'fileNameFor', 'saveViaAnchor',
   'saveBlob', 'fetchDirect', 'describe', 'toDataUrl', 'sendToWorker', 'noteLanding'
 ].map(method).join('\n');
 
@@ -865,6 +865,34 @@ console.log('\n[18] a non-media body is rejected at fetch, not at decode time');
       .includes('https://pin.it/x'));
   ok('a lone gif gets a gifs-only index with no video claim',
     /1 gif/.test(pv.buildMediaMd([{ rec: { ...rec('g'), type: 'gif', ext: 'gif' } }])));
+}
+
+// The CSV and the markdown must name files that exist, even though the manifest
+// is filled in completion order and the files were named in queue order.
+{
+  const pv = new Klass();
+  pv.settings = { fileNaming: 'title', includeCsv: true };
+
+  // Standing in for a run where pin 0 finished last: savedName is the truth.
+  const results = [
+    { rec: { ...rec('cccccccc'), title: 'third in, saved second', type: 'video', ext: 'mp4', savedName: '003 third in saved second cccccccc.mp4', sourceUrl: 'https://pin.it/3' } },
+    { rec: { ...rec('aaaaaaaa'), title: 'first in, saved third', type: 'video', ext: 'mp4', savedName: '001 first in saved third aaaaaaaa.mp4', sourceUrl: 'https://pin.it/1' } },
+    { rec: { ...rec('bbbbbbbb'), title: 'second in, saved first', type: 'video', ext: 'mp4', savedName: '002 second in saved first bbbbbbbb.mp4', sourceUrl: 'https://pin.it/2' } }
+  ];
+
+  const csv = pv.buildCsv(results);
+  // Second field, not the first: column one is the index.
+  const csvNames = csv.split('\r\n').slice(1).map(l => /"[^"]*","([^"]*)"/.exec(l)[1]);
+  ok('every csv filename is the one actually written',
+    csvNames.join('|') === results.map(r => r.rec.savedName).join('|'), csvNames.join(' | '));
+
+  const md = pv.buildMediaMd(results);
+  for (const r of results) {
+    ok(`markdown names ${r.rec.savedName}`, md.includes(r.rec.savedName));
+  }
+  ok('a positional fallback still works for a record never written',
+    pv.fileNameFor({ ...rec('dddddddd'), ext: 'webp' }, 4) === '005 Pin dddddddd.webp',
+    pv.fileNameFor({ ...rec('dddddddd'), ext: 'webp' }, 4));
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);

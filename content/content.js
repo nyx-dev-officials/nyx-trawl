@@ -1867,6 +1867,11 @@ class NyxTrawl {
         rec.finalKb = Math.round(out.size / 1024);
 
         const name = this.safeName(rec, i, ext);
+        // The name the file actually got on disk. The manifest is written later
+        // and cannot re-derive this: it is filled in completion order, and with
+        // several lanes running that is not the queue order safeName was given
+        // here. Without this, a CSV row can name a file that does not exist.
+        rec.savedName = name;
         if (zip) {
           // Held until finish(). This is the one place where memory is not
           // bounded by concurrency, and it has to be: a ZIP cannot be written
@@ -2346,6 +2351,17 @@ class NyxTrawl {
 
 
 
+  /**
+   * The name a file was actually saved under.
+   *
+   * Falls back to the positional name only for a record that was never written,
+   * which is the case when the preview panel or the copy-links button asks for a
+   * name for something that is not on disk yet.
+   */
+  fileNameFor(rec, i) {
+    return rec.savedName || this.safeName(rec, i, rec.ext);
+  }
+
   buildCsv(results) {
     // 'via' and 'note' are here because a .ts file in a folder of .webp is
     // otherwise inexplicable weeks later, and the note says which player it
@@ -2357,7 +2373,7 @@ class NyxTrawl {
     const rows = results.map((r, i) => {
       const rec = r.rec;
       return [
-        i + 1, this.safeName(rec, i, rec.ext), rec.title, rec.type,
+        i + 1, this.fileNameFor(rec, i), rec.title, rec.type,
         rec.width, rec.height,
         rec.realWidth || rec.width, rec.realHeight || rec.height,
         rec.finalKb || rec.actualKb || '',
@@ -2425,7 +2441,7 @@ class NyxTrawl {
     out.push('| # | file | type | size | source pin |');
     out.push('| --- | --- | --- | --- | --- |');
     for (const { rec, i } of items) {
-      out.push(`| ${i + 1} | \`${cell(this.safeName(rec, i, rec.ext))}\` | ${rec.type} | ${kb(rec)} | ${rec.sourceUrl ? `[open](${rec.sourceUrl})` : ''} |`);
+      out.push(`| ${i + 1} | \`${cell(this.fileNameFor(rec, i))}\` | ${rec.type} | ${kb(rec)} | ${rec.sourceUrl ? `[open](${rec.sourceUrl})` : ''} |`);
     }
     out.push('');
 
@@ -2434,7 +2450,7 @@ class NyxTrawl {
     for (const { rec, i } of items) {
       out.push(`## ${i + 1}. ${cell(rec.title) || 'Untitled'}`);
       out.push('');
-      out.push(`- file: \`${cell(this.safeName(rec, i, rec.ext))}\``);
+      out.push(`- file: \`${cell(this.fileNameFor(rec, i))}\``);
       out.push(`- type: ${rec.type} (${rec.ext || 'unknown'})`);
       const d = dims(rec);
       if (d) out.push(`- dimensions: ${d}`);
