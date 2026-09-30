@@ -48,13 +48,16 @@ globalThis.NyxTrawl = Klass;
 
 // Top-level helpers the class body calls. Read from the source so a change to
 // the real implementation is what gets tested.
-globalThis.decodeImage = new Function(
-  'describeError',
-  'return ' + /async function decodeImage\(([\s\S]*?)\n\}/.exec(src)[0] + ';'
-)(globalThis.describeError || ((e) => (e && e.message) || String(e)));
 globalThis.describeError = new Function(
   'return ' + /function describeError\(([\s\S]*?)\n\}/.exec(src)[0] + ';'
 )();
+globalThis.readImageSize = new Function(
+  'return ' + /async function readImageSize\(blob\) \{([\s\S]*?)\n\}/.exec(src)[0] + ';'
+)();
+globalThis.decodeImage = new Function(
+  'describeError', 'readImageSize',
+  'return ' + /async function decodeImage\(([\s\S]*?)\n\}/.exec(src)[0] + ';'
+)(globalThis.describeError, globalThis.readImageSize);
 
 /**
  * Stand-in canvas. Size is a deterministic function of quality, and the
@@ -450,10 +453,88 @@ console.log('\n[17] a second decoder rescues what createImageBitmap refuses');
 
   // The pipeline uses the fallback rather than the raw call.
   const cs = fs.readFileSync(path.join(__dirname, '..', 'content', 'content.js'), 'utf8');
-  ok('renderToBudget decodes through the fallback', /await decodeImage\(blob, sourceFormat\)/.test(cs));
-  ok('measure uses it too', /await decodeImage\(blob\)/.test(cs));
+  ok('renderToBudget decodes through the fallback, with the cap',
+    /await decodeImage\(blob, sourceFormat, MAX_WORK_PIXELS\)/.test(cs));
+  ok('measure uses it too, with a smaller cap of its own',
+    /await decodeImage\(blob, '', Math\.min\(4e6, 8e6\)\)/.test(cs));
   ok('the source format is sniffed for the message',
     /const sourceFormat = \(await this\.sniffBlob\(blob\)\)\.ext/.test(cs));
+}
+
+console.log('\n[18] the size is read from the header, so the limit is never reached');
+{
+  // The fix is avoidance, not recovery. A decoder handed a frame larger than it
+  // will materialise refuses outright, and the refusal is a bare
+  // InvalidStateError. Reading the dimensions from a few hundred bytes means
+  // asking for a frame that already fits.
+  const readImageSize = new Function(
+    'return ' + /async function readImageSize\(blob\) \{([\s\S]*?)\n\}/.exec(src)[0] + ';'
+  )();
+  const mk = {
+    jpeg: (w, h) => {
+      const b = new Uint8Array(64);
+      b.set([0xff, 0xd8, 0xff, 0xc0, 0x00, 0x11, 0x08,
+        (h >> 8) & 255, h & 255, (w >> 8) & 255, w & 255]);
+      return b;
+    },
+    png: (w, h) => {
+      const b = new Uint8Array(32);
+      b.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+      const dv = new DataView(b.buffer);
+      dv.setUint32(16, w); dv.setUint32(20, h);
+      return b;
+    },
+    webp: (w, h) => {
+      const b = new Uint8Array(40);
+      b.set([0x52, 0x49, 0x46, 0x46], 0);
+      b.set([0x57, 0x45, 0x42, 0x50], 8);
+      b.set([0x56, 0x50, 0x38, 0x58], 12);
+      b[24] = (w - 1) & 255; b[25] = ((w - 1) >> 8) & 255; b[26] = ((w - 1) >> 16) & 255;
+      b[27] = (h - 1) & 255; b[28] = ((h - 1) >> 8) & 255; b[29] = ((h - 1) >> 16) & 255;
+      return b;
+    }
+  };
+  const wrap = bytes => ({
+    size: bytes.length,
+    slice: () => ({ arrayBuffer: async () => bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) })
+  });
+
+  for (const [name, f] of Object.entries(mk)) {
+    const s = await readImageSize(wrap(f(1200, 1600)));
+    ok(`${name} dimensions read without decoding`, s && s.width === 1200 && s.height === 1600,
+      s ? `${s.width}x${s.height}` : 'null');
+  }
+  const junk = await readImageSize(wrap(Uint8Array.from([1, 2, 3, 4, 5, 6, 7, 8])));
+  ok('unknown bytes give null rather than a guess', junk === null, JSON.stringify(junk));
+
+  // The decoder must be given the resize, not asked for a full frame and then
+  // drawn smaller. This is the whole point.
+  const huge = await readImageSize(wrap(mk.jpeg(12000, 9000)));
+  ok('a 108 MP source is recognised as oversized', huge.width * huge.height > 40e6,
+    `${(huge.width * huge.height / 1e6).toFixed(0)} MP`);
+
+  const realBitmap = global.createImageBitmap;
+  let asked = null;
+  global.createImageBitmap = async (b, opts) => {
+    asked = opts || null;
+    return { width: opts ? opts.resizeWidth : 100, height: opts ? opts.resizeHeight : 100, close() {} };
+  };
+  try {
+    await decodeImage(wrap(mk.jpeg(12000, 9000)), 'jpg', 40e6);
+    ok('the decode was asked for a smaller frame', !!asked, JSON.stringify(asked));
+    ok('resize options were supplied', asked && asked.resizeWidth > 0, JSON.stringify(asked));
+    ok('which fits the cap',
+      asked && asked.resizeWidth * asked.resizeHeight <= 40e6,
+      asked ? `${asked.resizeWidth}x${asked.resizeHeight}` : 'none');
+    ok('and the decoder was not asked to expand it', asked && asked.resizeWidth < 12000);
+
+    // A normal image must not be resized at all.
+    asked = null;
+    await decodeImage(wrap(mk.jpeg(1200, 1600)), 'jpg', 40e6);
+    ok('a normal image is decoded at full size', asked === null, JSON.stringify(asked));
+  } finally {
+    global.createImageBitmap = realBitmap;
+  }
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);

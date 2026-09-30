@@ -50,22 +50,113 @@ function describeContentType(type) {
 }
 
 /**
- * Decodes an image, with a second attempt through a different decoder.
+ * Reads an image's dimensions from its header, without decoding it.
  *
- * createImageBitmap is the fast path, but it is not the only one, and it is not
- * the tolerant one. An <img> element goes through the browser's regular image
- * pipeline, which is what actually renders the pin on the page, so anything
- * Pinterest is successfully showing there will decode here even when
- * createImageBitmap refuses it. That is the difference between "this file cannot
- * be processed" and "this file cannot be processed *by that one function*".
- *
- * The format is carried in the error, because "could not decode" without it is
- * half a diagnosis: knowing it is a HEIC rather than a JPEG is the whole answer
- * in most cases.
+ * This is the fix for the browser limit rather than a reaction to it. A decoder
+ * that is handed a frame larger than it will materialise refuses outright, and
+ * the refusal arrives as a bare InvalidStateError. Knowing the size first, from
+ * a few hundred bytes, means the limit is never approached: the frame is scaled
+ * in the same call that decodes it, so the full-size bitmap is never allocated.
  */
-async function decodeImage(blob, what) {
+async function readImageSize(blob) {
+  // Enough for a JPEG SOF, a PNG IHDR, a WebP VP8X, and an ispe box.
+  const head = new Uint8Array(await blob.slice(0, Math.min(blob.size, 262144)).arrayBuffer());
+  const dv = new DataView(head.buffer, head.byteOffset, head.byteLength);
+  const be32 = o => dv.getUint32(o, false);
+  const le16 = o => dv.getUint16(o, true);
+  const le32 = o => dv.getUint32(o, true);
+  const tag = (o, s) => {
+    for (let i = 0; i < s.length; i++) if (head[o + i] !== s.charCodeAt(i)) return false;
+    return true;
+  };
+
+  // PNG: IHDR width and height are the first thing after the 8-byte signature.
+  if (head[0] === 0x89 && head[1] === 0x50 && head.length > 24) {
+    return { width: be32(16), height: be32(20) };
+  }
+
+  // GIF: logical screen descriptor, little endian.
+  if (head[0] === 0x47 && head[1] === 0x49 && head.length > 10) {
+    return { width: le16(6), height: le16(8) };
+  }
+
+  // JPEG: walk the marker segments to the start of frame.
+  if (head[0] === 0xff && head[1] === 0xd8) {
+    let o = 2;
+    while (o + 9 < head.length) {
+      if (head[o] !== 0xff) { o++; continue; }
+      const marker = head[o + 1];
+      // Standalone markers carry no length.
+      if (marker === 0xd8 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) { o += 2; continue; }
+      const len = dv.getUint16(o + 2, false);
+      // SOF0-SOF15, excluding the DHT/JPG/DAC slots that share the range.
+      const isSOF = marker >= 0xc0 && marker <= 0xcf &&
+        marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc;
+      if (isSOF) return { width: dv.getUint16(o + 7, false), height: dv.getUint16(o + 5, false) };
+      if (len <= 0) break;
+      o += 2 + len;
+    }
+    return null;
+  }
+
+  // WebP: RIFF container, then VP8 / VP8L / VP8X.
+  if (tag(0, 'RIFF') && tag(8, 'WEBP')) {
+    if (tag(12, 'VP8X') && head.length > 30) {
+      // 24-bit little endian, minus one.
+      return {
+        width: 1 + (head[24] | (head[25] << 8) | (head[26] << 16)),
+        height: 1 + (head[27] | (head[28] << 8) | (head[29] << 16))
+      };
+    }
+    if (tag(12, 'VP8 ') && head.length > 26) {
+      return { width: dv.getUint16(26, true) & 0x3fff, height: dv.getUint16(24, true) & 0x3fff };
+    }
+    if (tag(12, 'VP8L') && head.length > 25) {
+      const b = head[21] | (head[22] << 8) | (head[23] << 16) | (head[24] << 24);
+      return { width: (b & 0x3fff) + 1, height: ((b >> 14) & 0x3fff) + 1 };
+    }
+    return null;
+  }
+
+  // HEIF and AVIF: dimensions live in an ispe box inside meta, so scan for it.
+  if (head.length > 4 && head[4] === 0x66 && head[5] === 0x74 && head[6] === 0x79 && head[7] === 0x70) {
+    for (let o = 8; o + 12 < head.length; o++) {
+      if (tag(o, 'ispe')) return { width: be32(o + 8), height: be32(o + 12) };
+    }
+    return null;
+  }
+
+  return null;
+}
+
+/**
+ * Decodes an image, scaled down in the same call if it is oversized.
+ *
+ * createImageBitmap accepts resizeWidth/resizeHeight, which makes the decoder
+ * shrink during decode. That is the point: a 100 megapixel source is never
+ * expanded into a 400 MB bitmap and then thrown away, it is decoded straight to
+ * the size actually needed. Asking the decoder for a full-size frame and then
+ * drawing it smaller is what runs into the limit.
+ *
+ * The <img> element is the second decoder. It goes through the browser's normal
+ * image pipeline, the same one rendering the pin on the page, so anything
+ * Pinterest displays successfully decodes that way even when createImageBitmap
+ * refuses.
+ */
+async function decodeImage(blob, what, maxPixels) {
+  const size = await readImageSize(blob).catch(() => null);
+  let opts;
+  if (size && size.width > 0 && size.height > 0 && maxPixels &&
+      size.width * size.height > maxPixels) {
+    const k = Math.sqrt(maxPixels / (size.width * size.height));
+    opts = {
+      resizeWidth: Math.max(1, Math.floor(size.width * k)),
+      resizeHeight: Math.max(1, Math.floor(size.height * k)),
+      resizeQuality: 'high'
+    };
+  }
   try {
-    return await createImageBitmap(blob);
+    return await createImageBitmap(blob, opts);
   } catch (first) {
     // Second decoder, via the element the page is already using.
     try {
@@ -2205,9 +2296,9 @@ class NyxTrawl {
   async measure(blob) {
     try {
       if (typeof createImageBitmap === 'function' && blob.type.startsWith('image/')) {
-        // The same fallback decode, so a size probe never fails where the real
-        // pipeline would have succeeded.
-        const bmp = await decodeImage(blob);
+        // The same fallback, and the same avoidance: never ask for a full-size
+        // frame, because that is what runs into the limit.
+        const bmp = await decodeImage(blob, '', Math.min(4e6, 8e6));
         const d = { width: bmp.width, height: bmp.height };
         bmp.close?.();
         return d;
@@ -2561,9 +2652,10 @@ class NyxTrawl {
     // Pinterest sent a heic rather than a jpeg is the whole diagnosis, because
     // one of them is a browser limitation and the other is a broken file.
     const sourceFormat = (await this.sniffBlob(blob)).ext;
-    // Decoded through the fallback, which uses the same path the page uses to
-    // display the pin.
-    const bmp = await decodeImage(blob, sourceFormat);
+    // Decoded at the size that is actually needed, in one call, so an oversized
+    // source never becomes a full-size bitmap. The limit is avoided rather than
+    // hit and recovered from.
+    const bmp = await decodeImage(blob, sourceFormat, MAX_WORK_PIXELS);
     const w = bmp.width;
     const h = bmp.height;
 
