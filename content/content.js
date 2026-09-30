@@ -44,6 +44,11 @@ const CHUNK = 100;
  */
 const FOLDER = 'NyxTrawl';
 
+/** Just the type, or "no type", for a message that has to stay short. */
+function describeContentType(type) {
+  return type || 'no content type';
+}
+
 const VIDEO_EXTS = new Set(['mp4', 'm4v', 'mov', 'webm']);
 const ANIMATED_EXTS = new Set(['gif']);
 
@@ -1920,9 +1925,11 @@ class NyxTrawl {
     for (let attempt = 0; attempt < tries; attempt++) {
       if (this.abortController?.signal.aborted) return { error: 'aborted' };
       try {
-        const blob = await this.fetchBlob(rec.url, rec.alternates);
-        if (blob && blob.size > 0) {
-          return { blob, sniffed: await this.sniffBlob(blob) };
+        // fetchBlob now returns the sniff it already did to reject non-media, so
+        // it is reused rather than repeating the work.
+        const got = await this.fetchBlob(rec.url, rec.alternates);
+        if (got && got.blob && got.blob.size > 0) {
+          return got;
         }
         last = { error: 'empty' };
       } catch (e) {
@@ -1960,15 +1967,29 @@ class NyxTrawl {
         });
         if (res.ok) {
           const blob = await res.blob();
-          // Content-Type is a hint, not a fact: pinimg serves XML under a .jpg
-          // path on a 403, and an HLS playlist arrives as text/plain. Both are
-          // accepted here and judged by their bytes in sniff(), which is the
-          // only place that can tell a real video from a playlist.
-          if (blob.size > 0 && !/^text\/html/.test(blob.type)) {
-            return blob;
+          if (blob.size === 0) {
+            lastErr = new Error('empty response');
+            continue;
           }
-          lastErr = new Error('empty response');
-          continue;
+
+          // Judged by its bytes, here, before anything else touches it.
+          //
+          // Content-Type is a hint and a bad one: pinimg answers a 403 on
+          // `originals` with an XML body, sometimes under an image/* type. Those
+          // used to be accepted because they were not text/html, then sniffed
+          // as an unknown format, classified as a still, and handed to
+          // createImageBitmap, which threw InvalidStateError. The symptom was a
+          // file that could not be decoded; the cause was that the guard above
+          // it only excluded one of several non-media types.
+          //
+          // Rejecting them here means the ladder simply moves on to the next
+          // size variant, which is what it is for.
+          const sniffed = await this.sniffBlob(blob);
+          if (sniffed.ext === 'bin') {
+            lastErr = new Error(`not media (${describeContentType(blob.type)})`);
+            continue;
+          }
+          return { blob, sniffed };
         }
         lastErr = new Error(`HTTP ${res.status}`);
       } catch (e) {
@@ -2050,7 +2071,8 @@ class NyxTrawl {
     let total = 0;
 
     if (list.init) {
-      const init = await this.fetchBlob(list.init, []);
+      const initGot = await this.fetchBlob(list.init, []);
+      const init = initGot && initGot.blob;
       if (!init) return { error: 'could not fetch the initialisation segment' };
       parts.push(new Uint8Array(await init.arrayBuffer()));
       total += init.size;
@@ -2061,7 +2083,8 @@ class NyxTrawl {
     // buys nothing, since the whole file is assembled in memory anyway.
     for (const url of list.segments) {
       if (this.abortController?.signal.aborted) return { error: 'aborted' };
-      const seg = await this.fetchBlob(url, []);
+      const segGot = await this.fetchBlob(url, []);
+      const seg = segGot && segGot.blob;
       if (!seg) return { error: 'a segment could not be fetched' };
       const bytes = new Uint8Array(await seg.arrayBuffer());
       parts.push(bytes);
@@ -2393,6 +2416,7 @@ class NyxTrawl {
    * lever is fewer pixels, so it is scaled instead and the loss is real. Either
    * way the result is reported rather than assumed.
    */
+
   /**
    * True when the source can be written exactly as it is.
    *

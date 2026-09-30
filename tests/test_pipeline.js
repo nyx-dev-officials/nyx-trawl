@@ -26,7 +26,7 @@ function method(name) {
 }
 
 const body = [
-  'fetchWithRetry', 'wait', 'measure', 'safeName', 'sniffBlob', 'candidatesFor', 'fallbackSizes', 'laneCount', 'noteOnce', 'resetErrorNotes', 'assembleFromPlaylist', 'fetchText',
+  'fetchWithRetry', 'fetchBlob', 'wait', 'measure', 'safeName', 'sniffBlob', 'candidatesFor', 'fallbackSizes', 'laneCount', 'noteOnce', 'resetErrorNotes', 'assembleFromPlaylist', 'fetchText',
   'estimateSize', 'folderFor', 'folderName', 'runPipeline', 'runPipelineInner', 'saveOne', 'buildCsv', 'saveViaAnchor',
   'saveBlob', 'fetchDirect', 'describe', 'toDataUrl', 'sendToWorker', 'noteLanding'
 ].map(method).join('\n');
@@ -66,6 +66,9 @@ const kindOf = new Function(
 
 const MAX_WORK_PIXELS = 40e6;
 globalThis.MAX_WORK_PIXELS = MAX_WORK_PIXELS;
+globalThis.describeContentType = new Function(
+  'return ' + /function describeContentType\(([\s\S]*?)\n\}/.exec(src)[0] + ';'
+)();
 globalThis.describeError = new Function(
   'return ' + /function describeError\(([\s\S]*?)\n\}/.exec(src)[0] + ';'
 )();
@@ -92,6 +95,9 @@ globalThis.HLS_MAX_BYTES = 512 * 1024 * 1024;
 const sniffBody = /\n  static sniff\(bytes\) \{([\s\S]*?)\n  \}/.exec(src)[1];
 const sniffBytes = new Function('bytes', sniffBody);
 globalThis.sniffBytes = sniffBytes;
+// sniffBlob delegates to the static NyxTrawl.sniff, which the eval-scoped class
+// body reaches by that exact name.
+globalThis.NyxTrawl = { sniff: sniffBytes };
 
 // The ZIP writer is a real content script, loaded before content.js. Evaluating
 // it here tests the shipped file rather than a copy.
@@ -135,7 +141,14 @@ function harness(behaviour) {
   pv.manifest = [];
   pv.safeBoardName = () => 'poster design';
   pv.abortController = null;
-  pv.fetchBlob = behaviour;
+  // fetchBlob returns { blob, sniffed } so the sniff it did to reject non-media
+  // is not repeated. The harness wraps whatever the test provides into that
+  // shape, so individual tests can keep returning a plain blob.
+  pv.fetchBlob = async (url, alts) => {
+    const b = await behaviour(url, alts);
+    if (!b) return null;
+    return { blob: b, sniffed: await pv.sniffBlob(b) };
+  };
   return pv;
 }
 
@@ -168,9 +181,11 @@ const masterPlaylist =
   '#EXT-X-STREAM-INF:BANDWIDTH=2400000,RESOLUTION=1080x1920\nhi.m3u8\n';
 
 // A text file that is not an image at all.
-const textBlob = body => ({
-  size: body.length, type: 'application/vnd.apple.mpegurl',
-  slice: () => ({ arrayBuffer: async () => Uint8Array.from(M3U8_HEAD).buffer }),
+// A text file that is not an image at all. `head` is what the sniffer reads, and
+// for a non-media body it is deliberately not a media signature.
+const textBlob = (body, type = 'text/plain', head = M3U8_HEAD) => ({
+  size: body.length, type,
+  slice: () => ({ arrayBuffer: async () => Uint8Array.from(head).buffer }),
   arrayBuffer: async () => new TextEncoder().encode(body).buffer,
   text: async () => body
 });
@@ -691,7 +706,11 @@ console.log('\n[16d] fragmented MP4 is recognised as browser-playable');
   ].join('');
   const init = fakeBlob(512, 'video/mp4', MP4_HEAD);
   const frag = fakeBlob(4096, 'video/mp4', [0, 0, 0, 24, 0x66, 0x74, 0x79, 0x70, 0x6d, 0x6f, 0x6f, 0x66]);
-  pv.fetchBlob = async url => (/\.mp4$/.test(url) ? init : frag);
+  // Stands in for the real fetchBlob, which returns { blob, sniffed }.
+  pv.fetchBlob = async url => {
+    const b = /\.mp4$/.test(url) ? init : frag;
+    return { blob: b, sniffed: await pv.sniffBlob(b) };
+  };
 
   const r = await pv.assembleFromPlaylist(fmp4, 'https://x/v/init.mp4');
   ok('it assembled something', !!r.bytes, String(r.error));
@@ -704,7 +723,7 @@ console.log('\n[16e] MPEG-TS output is flagged, not passed off as universal');
 {
   const pv = harness(async () => jpegBlob(10));
   const ts = fakeBlob(2048, 'video/mp2t', [0x47, 0x40, 0x00, 0x10]);
-  pv.fetchBlob = async () => ts;
+  pv.fetchBlob = async () => ({ blob: ts, sniffed: await pv.sniffBlob(ts) });
   const r = await pv.assembleFromPlaylist(
     '#EXTM3U\n#EXTINF:4.0,\na.ts\n#EXTINF:4.0,\nb.ts\n#EXT-X-ENDLIST\n', 'https://x/v/a.m3u8');
   ok('it is a .ts', r.ext === 'ts', r.ext);
@@ -732,6 +751,72 @@ console.log('\n[17] a video is looked for as an mp4, not just as a playlist');
   // A video path has no size segment and must not be rewritten into one.
   const vid = pv.candidatesFor('https://v1.pinimg.com/videos/aa/bb/hash.mp4');
   ok('a video keeps its own path', !/\/(originals|\d+x)\//.test(vid[0]), vid[0]);
+}
+
+console.log('\n[18] a non-media body is rejected at fetch, not at decode time');
+{
+  // This is the reported failure: "the browser could not decode this image
+  // (code 11)" on the Pinterest homepage. pinimg answers a 403 on `originals`
+  // with an XML body, sometimes with an image/* content type. The old guard
+  // only excluded text/html, so the XML was accepted, sniffed as unknown,
+  // classified as a still, and handed to createImageBitmap.
+  //
+  // Exercised against the real fetchBlob with a stubbed network, because
+  // replacing the method would only test the replacement.
+  const asked = [];
+  const realFetch = global.fetch;
+  global.fetch = async url => {
+    asked.push(String(url));
+    if (/\/originals\//.test(String(url))) {
+      // Forbidden, with an XML body and a misleading image content type.
+      return {
+        ok: true, status: 200,
+        blob: async () => textBlob('<?xml version="1.0"?><Error>Forbidden</Error>',
+          'image/jpeg', [0x3c, 0x3f, 0x78, 0x6d, 0x6c])
+      };
+    }
+    return { ok: true, status: 200, blob: async () => jpegBlob(900_000) };
+  };
+
+  // Built without harness(), because that installs its own fetchBlob and this
+  // test is specifically about the real one.
+  const mkReal = () => {
+    const p = new Klass();
+    p.settings = { fileNaming: 'title', quality: 90, maxRetries: 3, outputFormat: 'image/webp' };
+    // fetchBlob reads abortController.signal for every request.
+    p.abortController = { signal: { aborted: false } };
+    p.flash = () => {};
+    return p;
+  };
+
+  const pv = mkReal();
+  try {
+    const got = await pv.fetchBlob('https://i.pinimg.com/originals/a/a/aaaaaaaa.jpg', []);
+    ok('the XML body was skipped, not returned', got && got.blob, 'nothing returned');
+    ok('it landed on a real image', got && got.sniffed.ext === 'jpg', got && got.sniffed.ext);
+    ok('the ladder moved past the bad size', asked.length > 1, asked.join(' -> '));
+    ok('and the original was tried first', /originals/.test(asked[0]), asked[0]);
+  } finally {
+    global.fetch = realFetch;
+  }
+
+  // And when nothing in the ladder is media, it must fail at fetch rather than
+  // hand a non-image to the canvas.
+  global.fetch = async () => ({
+    ok: true, status: 200,
+    blob: async () => textBlob('<Error/>', 'text/xml', [0x3c, 0x3f, 0x78, 0x6d, 0x6c])
+  });
+  const pv2 = mkReal();
+  try {
+    let threw = null;
+    try {
+      await pv2.fetchBlob('https://i.pinimg.com/736x/a/a/aaaaaaaa.jpg', []);
+    } catch (e) { threw = e; }
+    ok('an all-XML ladder is rejected at fetch', !!threw, 'no error thrown');
+    ok('and the message says it was not media', /not media/.test(threw?.message || ''), threw?.message);
+  } finally {
+    global.fetch = realFetch;
+  }
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);
