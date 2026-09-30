@@ -27,7 +27,7 @@ function method(name) {
 
 const body = [
   'fetchWithRetry', 'fetchBlob', 'wait', 'measure', 'safeName', 'sniffBlob', 'candidatesFor', 'fallbackSizes', 'laneCount', 'noteOnce', 'resetErrorNotes', 'assembleFromPlaylist', 'fetchText',
-  'estimateSize', 'folderFor', 'folderName', 'runPipeline', 'runPipelineInner', 'saveOne', 'buildCsv', 'saveViaAnchor',
+  'estimateSize', 'folderFor', 'folderName', 'runPipeline', 'runPipelineInner', 'saveOne', 'buildCsv', 'buildMediaMd', 'saveViaAnchor',
   'saveBlob', 'fetchDirect', 'describe', 'toDataUrl', 'sendToWorker', 'noteLanding'
 ].map(method).join('\n');
 
@@ -625,11 +625,16 @@ console.log('\n[15] a mixed board saves each kind as itself');
     globalThis.NyxTrawlZip.ZipWriter = RealZip;
   }
 
-  const media = added.filter(n => !n.endsWith('.csv'));
-  ok('three files went into the archive', media.length === 3, media.join(' | '));
+  // Excludes the .csv and the markdown, so this counts media and only media.
+  const media = added.filter(n => !/\.(csv|md)$/.test(n));
+  ok('three media files went into the archive', media.length === 3, media.join(' | '));
   ok('the gif stayed a .gif', media.some(n => /\.gif$/.test(n)), media.join(' | '));
   ok('the video stayed a .mp4', media.some(n => /\.mp4$/.test(n)), media.join(' | '));
   ok('the still became .webp', media.some(n => /\.webp$/.test(n)), media.join(' | '));
+  // The legend rides inside the same archive, so a mixed set stays one
+  // download rather than a folder plus a loose .md.
+  ok('the markdown index is inside the archive', added.includes('videos.md'), added.join(' | '));
+  ok('and the csv is too', added.includes('pins.csv'), added.join(' | '));
 
   // The decisive one: a re-encoded GIF is a single still frame.
   ok('the canvas was used once, for the still only', rendered.length === 1,
@@ -821,6 +826,45 @@ console.log('\n[18] a non-media body is rejected at fetch, not at decode time');
   } finally {
     global.fetch = realFetch;
   }
+}
+
+// The markdown index of non-still media: what gets written, and when.
+{
+  const pv = new Klass();
+  pv.settings = { fileNaming: 'title', includeCsv: true };
+
+  ok('no markdown when everything is an image',
+    pv.buildMediaMd([{ rec: { ...rec('a'), type: 'image' } }]) === '');
+
+  const mixed = [
+    { rec: { ...rec('a'), type: 'image' } },
+    { rec: { ...rec('v1'), title: 'Cool loop | with pipe', type: 'video', ext: 'ts',
+             width: 1920, height: 1080, actualKb: 3000, sourceUrl: 'https://pin.it/abc',
+             url: 'https://v.pinimg.com/v1.m3u8', viaHls: true, segments: 42,
+             note: 'needs VLC or mpv' } },
+    { rec: { ...rec('g1'), title: 'Animated', type: 'gif', ext: 'gif', actualKb: 900,
+             sourceUrl: 'https://pin.it/gif1', url: 'https://i.pinimg.com/g.gif' } }
+  ];
+  const md = pv.buildMediaMd(mixed);
+
+  ok('markdown names both non-image types', /1 video/.test(md) && /1 gif/.test(md));
+  ok('the image is not listed as a video', !/^\| \d+ .*\| image \|/m.test(md));
+  ok('every video source link is present',
+    md.includes('https://pin.it/abc') && md.includes('https://pin.it/gif1'));
+  ok('the direct media link is present', md.includes('https://v.pinimg.com/v1.m3u8'));
+  ok('a pipe in a title cannot break the table', md.includes('Cool loop \\| with pipe'));
+  ok('the needs-an-external-player note is carried', /needs VLC or mpv/.test(md));
+  ok('hls provenance is carried', /hls, 42 segments/.test(md));
+  ok('the ts caveat is stated for a human', /no browser will play/.test(md));
+  ok('the file is named in the index', /^\| 2 .*\.ts.*\|$/m.test(md),
+    md.split('\n').find(l => l.startsWith('| 2 ')) || '(no row)');
+  ok('exactly one table row per non-image, so the row count is the count',
+    md.split('\n').filter(l => /^\| \d+ /.test(l)).length === 2);
+  ok('a lone video still gets its link',
+    pv.buildMediaMd([{ rec: { ...rec('v'), type: 'video', ext: 'mp4', sourceUrl: 'https://pin.it/x' } }])
+      .includes('https://pin.it/x'));
+  ok('a lone gif gets a gifs-only index with no video claim',
+    /1 gif/.test(pv.buildMediaMd([{ rec: { ...rec('g'), type: 'gif', ext: 'gif' } }])));
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);

@@ -1973,23 +1973,43 @@ class NyxTrawl {
       }
     }));
 
+    // The markdown index is written on its own merit, not behind includeCsv: a
+    // .ts or .mp4 in a folder of .webp needs a legend, and for a mixed set this
+    // file is the only record of which saved file came from which pin.
+    const mediaMd = this.buildMediaMd(manifest);
+    const mediaMdName = manifest.some(m => m.rec?.type === 'video')
+      ? 'videos.md' : (mediaMd ? 'gifs.md' : '');
+
     if (zip) {
       if (this.settings.includeCsv && manifest.length) {
         // The manifest rides inside the archive, so one download carries the
         // images and their source links together.
         archive.add('pins.csv', new TextEncoder().encode(this.buildCsv(manifest)));
       }
+      // Inside the same archive as the files it describes, so a mixed set stays
+      // one download rather than a folder plus a loose .md.
+      if (mediaMd) archive.add(mediaMdName, new TextEncoder().encode(mediaMd));
       if (archive.count) {
         // Kept for the summary line, so "saved 42 pins" and the archive on disk
         // can never disagree.
         this.archiveCount = archive.count;
         await this.saveBlob(null, zipName, folder, archive.finish());
       }
-    } else if (this.settings.includeCsv && manifest.length) {
-      await this.saveBlob(
-        null, 'pins.csv', folder,
-        new Blob([this.buildCsv(manifest)], { type: 'text/csv;charset=utf-8' })
-      );
+    } else {
+      if (this.settings.includeCsv && manifest.length) {
+        await this.saveBlob(
+          null, 'pins.csv', folder,
+          new Blob([this.buildCsv(manifest)], { type: 'text/csv;charset=utf-8' })
+        );
+      }
+      // A single pin that is a video still gets its legend, otherwise a lone
+      // .ts arrives with no indication that it needs an external player.
+      if (mediaMd) {
+        await this.saveBlob(
+          null, mediaMdName, folder,
+          new Blob([mediaMd], { type: 'text/markdown;charset=utf-8' })
+        );
+      }
     }
 
     // The summary. Teardown now happens in runPipeline's finally block, so it
@@ -2351,6 +2371,84 @@ class NyxTrawl {
       ].map(esc).join(',');
     });
     return [head.map(esc).join(','), ...rows].join('\r\n');
+  }
+
+  /**
+   * A single markdown index of everything that is not a still.
+   *
+   * Returns '' when the set is all images, so nothing is written needlessly.
+   *
+   * This exists because a .mp4 or .ts sitting in a folder of .webp is
+   * inexplicable weeks later, and a .ts does not open in a browser at all.
+   * pins.csv already carries the URLs, but a consumer has to parse a CSV to
+   * get them; this is the same data laid out to be read by a person or a model
+   * without a parser. It is written whenever there is a video, regardless of
+   * the includeCsv setting, because for a mixed set this file is the only
+   * record of which saved file came from which pin.
+   */
+  buildMediaMd(results) {
+    const items = results
+      .map((r, i) => ({ rec: r.rec, i }))
+      .filter(r => r.rec.type === 'video' || r.rec.type === 'gif');
+    if (!items.length) return '';
+
+    // Pipes and newlines would break the table; the filename cell is wrapped in
+    // backticks so a title containing a backtick cannot end the code span.
+    const cell = v => String(v ?? '')
+      .replace(/\|/g, '\\|').replace(/\r?\n/g, ' ').replace(/`/g, "'").trim();
+    const kb = r => {
+      const n = r.finalKb || r.actualKb;
+      return n ? `${Math.round(n)} KB` : '';
+    };
+    const dims = r => {
+      const w = r.realWidth || r.width, h = r.realHeight || r.height;
+      return w && h ? `${w}x${h}` : '';
+    };
+
+    const videos = items.filter(r => r.rec.type === 'video').length;
+    const gifs = items.length - videos;
+    const tally = [videos && `${videos} video`, gifs && `${gifs} gif`]
+      .filter(Boolean).join(', ');
+
+    const out = [];
+    out.push(`# Videos and GIFs`);
+    out.push('');
+    out.push(`${tally}, out of ${results.length} saved.`);
+    out.push('');
+    out.push('Every file listed here sits alongside the images in this export.');
+    out.push('A `ts` file is a valid video that no browser will play; it needs');
+    out.push('VLC or mpv. A `mp4` from a playlist is assembled and will play.');
+    out.push('');
+
+    out.push('## Index');
+    out.push('');
+    out.push('| # | file | type | size | source pin |');
+    out.push('| --- | --- | --- | --- | --- |');
+    for (const { rec, i } of items) {
+      out.push(`| ${i + 1} | \`${cell(this.safeName(rec, i, rec.ext))}\` | ${rec.type} | ${kb(rec)} | ${rec.sourceUrl ? `[open](${rec.sourceUrl})` : ''} |`);
+    }
+    out.push('');
+
+    // Detail per item. A model that only needs the links can stop after the
+    // index; a person debugging a file that will not play needs the rest.
+    for (const { rec, i } of items) {
+      out.push(`## ${i + 1}. ${cell(rec.title) || 'Untitled'}`);
+      out.push('');
+      out.push(`- file: \`${cell(this.safeName(rec, i, rec.ext))}\``);
+      out.push(`- type: ${rec.type} (${rec.ext || 'unknown'})`);
+      const d = dims(rec);
+      if (d) out.push(`- dimensions: ${d}`);
+      const s = kb(rec);
+      if (s) out.push(`- size: ${s}`);
+      if (rec.sourceUrl) out.push(`- source: ${rec.sourceUrl}`);
+      if (rec.url) out.push(`- media: ${rec.url}`);
+      if (rec.viaHls) out.push(`- via: hls, ${rec.segments || 0} segments`);
+      else if (rec.passthrough) out.push('- via: original file, copied');
+      if (rec.note) out.push(`- note: ${cell(rec.note)}`);
+      out.push('');
+    }
+
+    return out.join('\n');
   }
 
   notify(msg) {
