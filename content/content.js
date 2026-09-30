@@ -49,6 +49,53 @@ function describeContentType(type) {
   return type || 'no content type';
 }
 
+/**
+ * Decodes an image, with a second attempt through a different decoder.
+ *
+ * createImageBitmap is the fast path, but it is not the only one, and it is not
+ * the tolerant one. An <img> element goes through the browser's regular image
+ * pipeline, which is what actually renders the pin on the page, so anything
+ * Pinterest is successfully showing there will decode here even when
+ * createImageBitmap refuses it. That is the difference between "this file cannot
+ * be processed" and "this file cannot be processed *by that one function*".
+ *
+ * The format is carried in the error, because "could not decode" without it is
+ * half a diagnosis: knowing it is a HEIC rather than a JPEG is the whole answer
+ * in most cases.
+ */
+async function decodeImage(blob, what) {
+  try {
+    return await createImageBitmap(blob);
+  } catch (first) {
+    // Second decoder, via the element the page is already using.
+    try {
+      const url = URL.createObjectURL(blob);
+      try {
+        const img = new Image();
+        img.decoding = 'async';
+        img.src = url;
+        if (typeof img.decode === 'function') await img.decode();
+        else {
+          await new Promise((ok, bad) => {
+            img.onload = ok;
+            img.onerror = () => bad(new Error('element decode failed'));
+          });
+        }
+        if (!img.naturalWidth) throw new Error('element produced no dimensions');
+        return await createImageBitmap(img);
+      } finally {
+        URL.revokeObjectURL(url);
+      }
+    } catch (second) {
+      const label = what ? ` (${what})` : '';
+      const err = new Error(`could not decode${label}: ${describeError(first)}; ` +
+        `the image element also refused it: ${describeError(second)}`);
+      err.cause = first;
+      throw err;
+    }
+  }
+}
+
 const VIDEO_EXTS = new Set(['mp4', 'm4v', 'mov', 'webm']);
 const ANIMATED_EXTS = new Set(['gif']);
 
@@ -2158,7 +2205,9 @@ class NyxTrawl {
   async measure(blob) {
     try {
       if (typeof createImageBitmap === 'function' && blob.type.startsWith('image/')) {
-        const bmp = await createImageBitmap(blob);
+        // The same fallback decode, so a size probe never fails where the real
+        // pipeline would have succeeded.
+        const bmp = await decodeImage(blob);
         const d = { width: bmp.width, height: bmp.height };
         bmp.close?.();
         return d;
@@ -2508,7 +2557,13 @@ class NyxTrawl {
       return { blob, quality: null, passes: 0, scaled: false, untouched: true };
     }
 
-    const bmp = await createImageBitmap(blob);
+    // Named in the error, and it is the SOURCE format that matters: knowing
+    // Pinterest sent a heic rather than a jpeg is the whole diagnosis, because
+    // one of them is a browser limitation and the other is a broken file.
+    const sourceFormat = (await this.sniffBlob(blob)).ext;
+    // Decoded through the fallback, which uses the same path the page uses to
+    // display the pin.
+    const bmp = await decodeImage(blob, sourceFormat);
     const w = bmp.width;
     const h = bmp.height;
 

@@ -43,6 +43,7 @@ const PARSE_HLS = /function parseHlsPlaylist\(([\s\S]*?)\n\}/.exec(src);
 
   await page.evaluate((body, sniffBody) => {
     globalThis.MAX_WORK_PIXELS = 40e6;
+    globalThis.decodeImage = (b) => createImageBitmap(b);
     const K = (0, eval)('(class { static sniff(bytes) {' + sniffBody + '}\n' + body + ' })');
     window.NyxTrawl = K;
     const pv = new K();

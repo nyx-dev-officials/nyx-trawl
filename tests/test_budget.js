@@ -46,6 +46,16 @@ globalThis.MAX_WORK_PIXELS = MAX_WORK_PIXELS;
 const Klass = (0, eval)(`(class { static sniff(bytes) { ${SNIFF} }\n${body} })`);
 globalThis.NyxTrawl = Klass;
 
+// Top-level helpers the class body calls. Read from the source so a change to
+// the real implementation is what gets tested.
+globalThis.decodeImage = new Function(
+  'describeError',
+  'return ' + /async function decodeImage\(([\s\S]*?)\n\}/.exec(src)[0] + ';'
+)(globalThis.describeError || ((e) => (e && e.message) || String(e)));
+globalThis.describeError = new Function(
+  'return ' + /function describeError\(([\s\S]*?)\n\}/.exec(src)[0] + ';'
+)();
+
 /**
  * Stand-in canvas. Size is a deterministic function of quality, and the
  * response is deliberately non-linear: near-linear for smooth content, strongly
@@ -79,6 +89,9 @@ const alreadyWebp = () => { const b = { size: 400_000, type: 'image/webp', slice
 // JPEG magic, so the pass-through correctly declines: these stand in for photos,
 // and a photo is not already the WebP being requested.
 const JPEG_MAGIC = [0xff, 0xd8, 0xff, 0xe0, 0, 16, 0x4a, 0x46, 0x49, 0x46, 0, 1, 0, 0, 1, 0];
+const domErr = (name, code, message) => { const e = new Error(message || ''); e.name = name; e.code = code; return e; };
+const fakeBlob = (size, type, head) => ({ size, type, slice: () => ({ arrayBuffer: async () => Uint8Array.from(head).buffer }), arrayBuffer: async () => new ArrayBuffer(8) });
+
 const blob = (w, h) => ({
   width: w, height: h, size: 9_000_000, type: 'image/jpeg',
   slice: () => ({ arrayBuffer: async () => Uint8Array.from(JPEG_MAGIC).buffer }),
@@ -368,6 +381,79 @@ console.log('\n[16] an oversized source is reduced deliberately, not by crashing
   ok('and the cap is reported as a scale', r.scale < 1, String(r.scale));
   ok('the canvas stayed inside the limit',
     requested.w * requested.h <= 40e6, `${requested.w}x${requested.h}`);
+}
+
+console.log('\n[17] a second decoder rescues what createImageBitmap refuses');
+{
+  // The reported failure was InvalidStateError from createImageBitmap, which the
+  // fallback turns into "the file saved" for anything the page can display.
+  const realBitmap = global.createImageBitmap;
+  const realURL = global.URL;
+
+  let elementPathUsed = false;
+  const blob = fakeBlob(1200, 'image/jpeg', JPEG_MAGIC);
+
+  // createImageBitmap refuses everything, the way it does for a format it has
+  // no decoder for.
+  global.createImageBitmap = async b => {
+    if (b && b.__fromElement) { elementPathUsed = true; return { width: 1200, height: 900, close() {} }; }
+    throw domErr('InvalidStateError', 11, '');
+  };
+  // The <img> element path, stubbed: real DOM is not available here, but the
+  // test is about which decoder gets used, not about the browser.
+  global.Image = class {
+    set src(v) { this.__src = v; }
+    get src() { return this.__src; }
+    naturalWidth = 1200;
+    // Marks itself so the stub stands in for a successfully decoded element.
+    __fromElement = true;
+    async decode() { this.__ok = true; }
+  };
+  global.URL = {
+    createObjectURL: () => 'blob:stub',
+    revokeObjectURL: () => {},
+    ...(realURL ? { prototype: realURL.prototype } : {})
+  };
+
+  try {
+    const bmp = await decodeImage(blob, 'heic');
+    ok('the element decoder was reached', elementPathUsed);
+    ok('it produced a bitmap', bmp && bmp.width === 1200, String(bmp && bmp.width));
+  } finally {
+    global.createImageBitmap = realBitmap;
+    global.Image = undefined;
+    global.URL = realURL;
+  }
+
+  // When both refuse, the error has to name the format. "Could not decode"
+  // without it is half a diagnosis: heic is a browser limit, jpg is a bad file.
+  global.createImageBitmap = async () => { throw domErr('InvalidStateError', 11, ''); };
+  global.Image = class {
+    set src(v) { this.__src = v; }
+    get src() { return this.__src; }
+    naturalWidth = 0;
+    async decode() { throw new Error('unsupported'); }
+  };
+  global.URL = { createObjectURL: () => 'blob:stub', revokeObjectURL: () => {} };
+  try {
+    let err = null;
+    try { await decodeImage(blob, 'heic'); } catch (e) { err = e; }
+    ok('both failures are reported', !!err, 'no error');
+    ok('the message names the format', /heic/.test(err?.message || ''), err?.message);
+    ok('and mentions both decoders', /createImageBitmap|image element|element/i.test(err?.message || ''),
+      err?.message);
+  } finally {
+    global.createImageBitmap = realBitmap;
+    global.Image = undefined;
+    global.URL = realURL;
+  }
+
+  // The pipeline uses the fallback rather than the raw call.
+  const cs = fs.readFileSync(path.join(__dirname, '..', 'content', 'content.js'), 'utf8');
+  ok('renderToBudget decodes through the fallback', /await decodeImage\(blob, sourceFormat\)/.test(cs));
+  ok('measure uses it too', /await decodeImage\(blob\)/.test(cs));
+  ok('the source format is sniffed for the message',
+    /const sourceFormat = \(await this\.sniffBlob\(blob\)\)\.ext/.test(cs));
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);

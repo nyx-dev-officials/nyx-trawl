@@ -211,9 +211,20 @@ console.log('\n[11] downloads use a folder path and a resolvable URL');
   ok('tells the worker which directory to use', /dir: folder/.test(save));
   ok('uses the direct API, guarded by a feature check', /chrome\?\.downloads\?\.download/.test(save));
   ok('always saves, even without the worker', /saveViaAnchor/.test(save));
-  ok('no direct createObjectURL downloads anywhere',
-    (src3.match(/URL\.createObjectURL/g) || []).length === 0,
-    `${(src3.match(/URL\.createObjectURL/g) || []).length} remaining`);
+  // A blob: URL is useless for downloading — the downloads API and <a download>
+  // both reject them — so it must never reach either. It is legitimate for
+  // decoding, where the element decoder fallback needs one, so this asserts the
+  // use rather than banning the call.
+  const objUrls = (src3.match(/URL\.createObjectURL/g) || []).length;
+  ok('no blob URL is handed to a download', !/\.download\(\s*\{[^}]*URL\.createObjectURL/.test(src3) &&
+    !/a\.download\s*=\s*URL\.createObjectURL/.test(src3) && !/href\s*=\s*URL\.createObjectURL/.test(src3));
+  ok('blob URLs are only used for decoding', objUrls <= 1, `${objUrls} call sites`);
+  if (objUrls) {
+    // Every one must be revoked, or a long session leaks every image it decodes.
+    const creates = objUrls;
+    const revokes = (src3.match(/URL\.revokeObjectURL/g) || []).length;
+    ok('and every one is revoked', revokes >= creates, `${revokes} revokes for ${creates} creates`);
+  }
 }
 
 console.log('\n[10c] a missing element cannot take out its neighbours');

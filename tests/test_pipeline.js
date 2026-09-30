@@ -69,6 +69,10 @@ globalThis.MAX_WORK_PIXELS = MAX_WORK_PIXELS;
 globalThis.describeContentType = new Function(
   'return ' + /function describeContentType\(([\s\S]*?)\n\}/.exec(src)[0] + ';'
 )();
+globalThis.decodeImage = new Function(
+  'describeError',
+  'return ' + /async function decodeImage\(([\s\S]*?)\n\}/.exec(src)[0] + ';'
+)(e => (e && e.message) || String(e));
 globalThis.describeError = new Function(
   'return ' + /function describeError\(([\s\S]*?)\n\}/.exec(src)[0] + ';'
 )();
