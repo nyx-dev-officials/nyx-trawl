@@ -66,13 +66,18 @@ console.log(`  built in ${dir}`);
 const host = Object.create({});
 Object.assign(host, {
   abortController: null,
+  // fetchBlob returns { blob, sniffed }: it sniffs each candidate to reject
+  // non-media bodies, and hands that result on rather than repeating it.
   fetchBlob: async url => {
     const p = path.join(dir, new URL(url).pathname.replace(/^\/+/, ''));
     if (!fs.existsSync(p)) return null;
     const buf = fs.readFileSync(p);
     return {
-      size: buf.length, type: '',
-      arrayBuffer: async () => buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength)
+      blob: {
+        size: buf.length, type: '',
+        arrayBuffer: async () => buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength)
+      },
+      sniffed: { ext: 'bin', mime: 'application/octet-stream' }
     };
   },
   fetchText: async url => {
