@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Nyx Trawl — Pinterest Bulk Downloader",
-  "version": "2.2.0",
+  "version": "2.3.0",
   "description": "Scan and select Pinterest pins, then save them as individual images, CSV or JSON. Runs locally, no account, no upload.",
   "permissions": [
     "activeTab",
